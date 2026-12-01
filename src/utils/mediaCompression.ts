@@ -1,3 +1,5 @@
+import { transliterateToAsciiSlug } from './logic.js';
+
 export const MAX_AUDIO_UPLOAD_BYTES = 12 * 1024 * 1024; // 12 MB
 export const ALLOWED_AUDIO_EXTENSIONS = ['.mp3', '.ogg', '.m4a'] as const;
 export const AUDIO_ACCEPT_ATTR = '.mp3,.ogg,.m4a,audio/mpeg,audio/ogg,audio/mp4,audio/x-m4a';
@@ -160,9 +162,73 @@ export interface UploadedMediaResult {
   is_video?: boolean;
 }
 
+const EXT_TO_DEFAULT_MIME: Record<string, string> = {
+  '.mp3': 'audio/mpeg',
+  '.ogg': 'audio/ogg',
+  '.m4a': 'audio/mp4',
+  '.wav': 'audio/wav',
+  '.wave': 'audio/wav',
+  '.webp': 'image/webp',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.gif': 'image/gif',
+  '.avif': 'image/avif',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+};
+
+const MIME_TO_DEFAULT_EXT: Record<string, string> = {
+  'audio/mpeg': '.mp3',
+  'audio/mp3': '.mp3',
+  'audio/ogg': '.ogg',
+  'application/ogg': '.ogg',
+  'audio/mp4': '.m4a',
+  'audio/x-m4a': '.m4a',
+  'audio/m4a': '.m4a',
+  'image/webp': '.webp',
+  'image/jpeg': '.jpg',
+  'image/png': '.png',
+  'image/gif': '.gif',
+  'image/avif': '.avif',
+  'video/mp4': '.mp4',
+  'video/webm': '.webm',
+  'video/quicktime': '.mov',
+};
+
+export function resolveUploadMimeType(file: File): string {
+  const rawType = (file.type || '').trim();
+  if (rawType && rawType.toLowerCase() !== 'application/octet-stream') {
+    return rawType;
+  }
+  const ext = getFileExtension(file.name || '');
+  return EXT_TO_DEFAULT_MIME[ext] || 'application/octet-stream';
+}
+
+export function toSafeAsciiUploadFile(file: File, mimeType: string): File {
+  const rawName = (file.name || 'media').trim();
+  const dotIdx = rawName.lastIndexOf('.');
+  const rawBase = dotIdx > 0 ? rawName.slice(0, dotIdx) : rawName;
+  const rawExt = dotIdx >= 0 ? rawName.slice(dotIdx).toLowerCase().replace(/[^a-z0-9.]/g, '') : '';
+  const safeExt = rawExt && rawExt !== '.' ? rawExt : MIME_TO_DEFAULT_EXT[mimeType.toLowerCase()] || '';
+  const safeBase = transliterateToAsciiSlug(rawBase, 64);
+  const safeFilename = `${safeBase}${safeExt}`.replace(/[^a-zA-Z0-9._-]/g, '_');
+
+  if (file.name === safeFilename && (file.type || '').trim() === mimeType) {
+    return file;
+  }
+
+  return new File([file], safeFilename, {
+    type: mimeType,
+    lastModified: file.lastModified || Date.now(),
+  });
+}
+
 /**
  * Validates audio (MP3/OGG/M4A <= 12MB), compresses images to WebP via <canvas>,
- * and uploads via Supabase signed-url (with automatic /api/upload fallback).
+ * sanitizes filenames to ASCII, and uploads via Yandex S3 presigned URL
+ * (with automatic /api/upload multipart fallback if direct PUT fails).
  */
 export async function prepareAndUploadMedia(
   rawFile: File,
@@ -219,14 +285,18 @@ export async function prepareAndUploadMedia(
     );
   }
 
-  const fileToUpload = isImage
+  const compressedFile = isImage
     ? await compressImageToWebp(rawFile, { mode: options.imageMode, quality: 0.82 })
     : rawFile;
 
-  const mimeType = fileToUpload.type || 'application/octet-stream';
+  const mimeType = resolveUploadMimeType(compressedFile);
+  const fileToUpload = toSafeAsciiUploadFile(compressedFile, mimeType);
 
-  // Step 1: Try direct signed Supabase Storage upload first (bypasses Vercel 4.5MB limit)
+  // Step 1: Try direct presigned S3 upload first (bypasses serverless body limit)
   let uploadedToCloudStorage = false;
+  let signPolicyRejected = false;
+  let directFailureReason = '';
+
   try {
     const signRes = await options.authFetch('/api/upload/signed-url', {
       method: 'POST',
@@ -247,21 +317,25 @@ export async function prepareAndUploadMedia(
     };
 
     if (!signRes.ok) {
+      if ([400, 401, 403, 413].includes(signRes.status)) {
+        signPolicyRejected = true;
+      }
       throw new Error(
-        signData.error || (lang === 'ru' ? 'Формат файла не поддерживается.' : 'File rejected.')
+        signData.error ||
+          (lang === 'ru'
+            ? `Ошибка подготовки загрузки (HTTP ${signRes.status}).`
+            : `Upload initialization failed (HTTP ${signRes.status}).`)
       );
     }
 
     if (signData.direct && signData.signedUrl && signData.storedFilename) {
-      const uploadHeaders: Record<string, string> = signData.headers
-        ? { ...signData.headers }
-        : {
-            'Content-Type': mimeType,
-            ...(signData.provider !== 's3' ? { 'x-upsert': 'true' } : {}),
-          };
-      if (!uploadHeaders['Content-Type']) {
-        uploadHeaders['Content-Type'] = mimeType;
-      }
+      const contentTypeHeader = signData.headers?.['Content-Type'] || mimeType;
+      const uploadHeaders: Record<string, string> =
+        signData.provider === 's3'
+          ? { 'Content-Type': contentTypeHeader }
+          : signData.headers
+            ? { ...signData.headers, 'Content-Type': contentTypeHeader }
+            : { 'Content-Type': contentTypeHeader, 'x-upsert': 'true' };
 
       const putRes = await fetch(signData.signedUrl, {
         method: 'PUT',
@@ -269,10 +343,11 @@ export async function prepareAndUploadMedia(
         body: fileToUpload,
       });
       if (!putRes.ok) {
+        const putErrText = (await putRes.text().catch(() => '')).trim().slice(0, 200);
         throw new Error(
           lang === 'ru'
-            ? `Ошибка облачного хранилища (HTTP ${putRes.status}).`
-            : `Cloud storage upload failed (HTTP ${putRes.status}).`
+            ? `Ошибка облачного хранилища (HTTP ${putRes.status})${putErrText ? `: ${putErrText}` : '.'}`
+            : `Cloud storage upload failed (HTTP ${putRes.status})${putErrText ? `: ${putErrText}` : '.'}`
         );
       }
       uploadedToCloudStorage = true;
@@ -309,31 +384,55 @@ export async function prepareAndUploadMedia(
       };
     }
   } catch (directErr: any) {
-    if (uploadedToCloudStorage || fileToUpload.size > 4 * 1024 * 1024) {
+    directFailureReason = directErr?.message || String(directErr || '');
+    if (uploadedToCloudStorage || signPolicyRejected) {
       throw directErr;
     }
+    console.warn('[MediaUpload] Direct presigned PUT failed, falling back to /api/upload:', directFailureReason);
   }
 
-  // Fallback: standard multipart POST to /api/upload
+  // Step 2: Automatic fallback via POST /api/upload (FormData -> Node.js S3 PutObjectCommand)
   const fd = new FormData();
-  fd.append('file', fileToUpload);
+  fd.append('file', fileToUpload, fileToUpload.name);
   const res = await options.authFetch('/api/upload', {
     method: 'POST',
     body: fd,
   });
 
+  const rawText = await res.text().catch(() => '');
+  let data = {} as Partial<UploadedMediaResult> & { error?: string; message?: string };
+  if (rawText) {
+    try {
+      data = JSON.parse(rawText);
+    } catch {}
+  }
+
+  const serverErrorText =
+    (typeof data.error === 'string' && data.error.trim()) ||
+    (typeof data.message === 'string' && data.message.trim()) ||
+    (rawText && !rawText.trimStart().startsWith('<') ? rawText.trim().slice(0, 300) : '');
+
   if (res.status === 413) {
+    const fallbackNote = directFailureReason
+      ? lang === 'ru'
+        ? ` Прямая S3-загрузка ранее не удалась: ${directFailureReason}`
+        : ` Direct S3 PUT also failed: ${directFailureReason}`
+      : '';
     throw new Error(
-      lang === 'ru'
-        ? 'Файл слишком большой для прямого серверного запроса (лимит хостинга ~4.5 МБ).'
-        : 'File exceeds direct serverless upload limit (~4.5 MB).'
+      (serverErrorText ||
+        (lang === 'ru'
+          ? 'Файл слишком большой для прямого серверного запроса (лимит хостинга ~4.5 МБ).'
+          : 'File exceeds direct serverless upload limit (~4.5 MB).')) + fallbackNote
     );
   }
 
-  const data = (await res.json().catch(() => ({}))) as Partial<UploadedMediaResult> & { error?: string };
   if (!res.ok || !data.url) {
     throw new Error(
-      data.error || (lang === 'ru' ? `Ошибка загрузки (HTTP ${res.status})` : `Upload error (HTTP ${res.status})`)
+      serverErrorText
+        ? `${serverErrorText} (HTTP ${res.status})`
+        : lang === 'ru'
+          ? `Ошибка серверной загрузки (HTTP ${res.status})`
+          : `Server upload error (HTTP ${res.status})`
     );
   }
 

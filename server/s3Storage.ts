@@ -89,6 +89,9 @@ export function getS3Client(): S3Client {
       },
       // Path-style addressing works universally for Yandex Object Storage regardless of dots in bucket names
       forcePathStyle: true,
+      // Disable AWS SDK v3 automatic flexible checksums that break Yandex Object Storage presigned PUTs
+      requestChecksumCalculation: 'WHEN_REQUIRED',
+      responseChecksumValidation: 'WHEN_REQUIRED',
     });
     cachedClientSignature = sig;
   }
@@ -387,20 +390,22 @@ export async function s3CreatePresignedMediaPutUrl(
   const cfg = getS3Config();
   if (!cfg.configured) return null;
 
-  const effectiveType = contentType || guessMediaContentType(key);
-  const cacheControl = 'public, max-age=31536000, immutable';
-  const acl = 'public-read';
+  const trimmedType = typeof contentType === 'string' ? contentType.trim() : '';
+  const effectiveType =
+    trimmedType && trimmedType !== 'application/octet-stream'
+      ? trimmedType
+      : guessMediaContentType(key, 'application/octet-stream');
 
   let signedUrl: string;
   if (testPresignOverride) {
     signedUrl = await testPresignOverride(key, effectiveType);
   } else {
+    // Only Bucket, Key, and ContentType in PutObjectCommand so Yandex Object Storage
+    // presigned PUT signatures never break on ACL or extra signed headers
     const cmd = new PutObjectCommand({
       Bucket: cfg.bucket,
       Key: key,
       ContentType: effectiveType,
-      CacheControl: cacheControl,
-      ACL: acl,
     });
     signedUrl = await getSignedUrl(getS3Client(), cmd, { expiresIn: 900 });
   }
@@ -410,8 +415,6 @@ export async function s3CreatePresignedMediaPutUrl(
     objectPath: key,
     headers: {
       'Content-Type': effectiveType,
-      'Cache-Control': cacheControl,
-      'x-amz-acl': acl,
     },
   };
 }

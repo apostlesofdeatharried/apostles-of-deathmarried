@@ -804,22 +804,40 @@ export const uploadDatabaseToCloud = pushDatabaseBackupNow;
  * Uploads a media file (MP3, OGG, M4A, cover image, avatar, creation) to Yandex Object Storage
  * (`uploads/...`, public-read, immutable) or falls back to Supabase Storage (`media/...`).
  */
+export async function uploadMediaToCloudDetailed(
+  filename: string,
+  buffer: Buffer,
+  mimeType: string
+): Promise<{ ok: boolean; error?: string }> {
+  const trimmedMime = typeof mimeType === 'string' ? mimeType.trim() : '';
+  const effectiveMime =
+    trimmedMime && trimmedMime !== 'application/octet-stream'
+      ? trimmedMime
+      : guessMediaContentType(filename, 'application/octet-stream');
+
+  if (isS3Configured()) {
+    const s3Key = buildSafeS3MediaKey(filename);
+    try {
+      const ok = await s3PutPublicMediaObject(s3Key, buffer, effectiveMime);
+      return { ok };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Yandex S3 upload error';
+      console.warn('[CloudSync] Yandex S3 media upload error:', errMsg);
+      return { ok: false, error: errMsg };
+    }
+  }
+
+  const sbOk = await uploadMediaToSupabase(filename, buffer, effectiveMime);
+  return { ok: sbOk, error: sbOk ? undefined : 'Supabase Storage upload failed' };
+}
+
 export async function uploadMediaToCloud(
   filename: string,
   buffer: Buffer,
   mimeType: string
 ): Promise<boolean> {
-  if (isS3Configured()) {
-    const s3Key = buildSafeS3MediaKey(filename);
-    try {
-      const effectiveMime = mimeType || guessMediaContentType(filename);
-      return await s3PutPublicMediaObject(s3Key, buffer, effectiveMime);
-    } catch (err) {
-      console.warn('[CloudSync] Yandex S3 media upload error:', err instanceof Error ? err.message : 'unknown error');
-      return false;
-    }
-  }
-  return uploadMediaToSupabase(filename, buffer, mimeType);
+  const res = await uploadMediaToCloudDetailed(filename, buffer, mimeType);
+  return res.ok;
 }
 
 export async function uploadMediaToSupabase(
@@ -860,7 +878,7 @@ export async function uploadMediaToSupabase(
 
 /**
  * Generates a short-lived signed upload URL for direct browser-to-cloud Storage uploads.
- * Prefers Yandex Object Storage S3 (`uploads/...`, public-read, immutable), falling back to Supabase.
+ * Prefers Yandex Object Storage S3 (`uploads/...`, Bucket/Key/ContentType only), falling back to Supabase.
  */
 export async function createSignedMediaUploadUrl(
   filename: string,
@@ -872,9 +890,14 @@ export async function createSignedMediaUploadUrl(
   provider?: 's3' | 'supabase';
   headers?: Record<string, string>;
 } | null> {
+  const trimmedMime = typeof mimeType === 'string' ? mimeType.trim() : '';
+  const effectiveMime =
+    trimmedMime && trimmedMime !== 'application/octet-stream'
+      ? trimmedMime
+      : guessMediaContentType(filename, 'application/octet-stream');
+
   if (isS3Configured()) {
     const s3Key = buildSafeS3MediaKey(filename);
-    const effectiveMime = mimeType || guessMediaContentType(filename);
     try {
       const signed = await s3CreatePresignedMediaPutUrl(s3Key, effectiveMime);
       if (signed) {

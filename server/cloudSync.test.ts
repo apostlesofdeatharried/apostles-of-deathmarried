@@ -609,13 +609,23 @@ test('Yandex Object Storage (S3) CloudSync uses ACL private for db/apostles.db, 
     assert.equal(mediaPut.ContentType, 'image/webp');
     assert.equal(mediaPut.CacheControl, 'public, max-age=31536000, immutable');
 
-    // 5. Presigned upload URL targets uploads/<ascii> with public-read + immutable headers
+    // 5. Presigned upload URL targets uploads/<ascii> with ONLY Content-Type header (no ACL or Cache-Control)
     const signed = await createSignedMediaUploadUrl('новый трек.mp3', 'audio/mpeg');
     assert.ok(signed);
     assert.equal(signed.provider, 's3');
     assert.equal(signed.objectPath, 'uploads/novyy_trek.mp3');
-    assert.equal(signed.headers?.['x-amz-acl'], 'public-read');
-    assert.equal(signed.headers?.['Cache-Control'], 'public, max-age=31536000, immutable');
+    assert.equal(signed.headers?.['Content-Type'], 'audio/mpeg');
+    assert.equal(signed.headers?.['x-amz-acl'], undefined);
+    assert.equal(signed.headers?.['Cache-Control'], undefined);
+
+    const signedEmptyMp3 = await createSignedMediaUploadUrl('без_типа.mp3', '');
+    assert.ok(signedEmptyMp3);
+    assert.equal(signedEmptyMp3.headers?.['Content-Type'], 'audio/mpeg');
+
+    const signedEmptyBin = await createSignedMediaUploadUrl('raw_blob.bin', '');
+    assert.ok(signedEmptyBin);
+    assert.equal(signedEmptyBin.headers?.['Content-Type'], 'application/octet-stream');
+
     assert.equal(
       buildS3PublicMediaUrl('/uploads/cover_01.webp'),
       'https://storage.yandexcloud.net/apostles-yandex-bucket/uploads/cover_01.webp'

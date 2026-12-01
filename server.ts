@@ -25,6 +25,7 @@ import {
   isCloudStorageConfigured,
   isS3Configured,
   uploadMediaToCloud,
+  uploadMediaToCloudDetailed,
   createSignedMediaUploadUrl,
   fetchMediaFromSupabase,
   deleteMediaFromCloud,
@@ -9366,11 +9367,23 @@ app.post('/api/upload', uploadRateLimit, requireAuth, (req: AuthRequest, res: Re
 
     let uploadedToCloud = false;
     if (fileBuffer && isCloudStorageConfigured()) {
-      uploadedToCloud = await uploadMediaToCloud(
+      const cloudRes = await uploadMediaToCloudDetailed(
         req.file.filename,
         fileBuffer,
-        req.file.mimetype || 'application/octet-stream'
+        req.file.mimetype || ''
       );
+      uploadedToCloud = cloudRes.ok;
+      if (!cloudRes.ok && isS3Configured()) {
+        if (req.file.path && fs.existsSync(req.file.path)) {
+          try {
+            fs.unlinkSync(req.file.path);
+          } catch {}
+        }
+        res.status(502).json({
+          error: `Ошибка загрузки в Yandex Object Storage: ${cloudRes.error || 'S3 error'}`,
+        });
+        return;
+      }
     }
 
     // Persist uploaded file binary in SQLite uploaded_blobs (up to 25MB) as fallback when S3 is not configured
