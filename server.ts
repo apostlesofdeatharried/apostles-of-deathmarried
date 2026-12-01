@@ -32,6 +32,7 @@ import {
 } from './server/cloudSync.js';
 import {
   buildS3PublicMediaUrl,
+  guessMediaContentType,
   normalizeUploadSubpath,
 } from './server/s3Storage.js';
 import { runSupabaseToS3Migration } from './server/s3Migration.js';
@@ -399,15 +400,8 @@ function buildSafeUploadFilename(originalName: string, mimeType: string): string
   );
 }
 
-// Multer storage configuration with strict mime/extension validation
-const storage = multer.diskStorage({
-  destination: (_req, _file, cb) => {
-    cb(null, uploadDir);
-  },
-  filename: (_req, file, cb) => {
-    cb(null, buildSafeUploadFilename(file.originalname, file.mimetype));
-  },
-});
+// Multer in-memory storage (all uploads stream into Buffer and go directly to Yandex S3 / cloud storage; never writes to local disk)
+const storage = multer.memoryStorage();
 
 const UPLOAD_AUDIO_EXTENSIONS = new Set(['.mp3', '.ogg', '.m4a']);
 const MAX_AUDIO_UPLOAD_BYTES = 12 * 1024 * 1024; // 12 MB
@@ -9260,7 +9254,7 @@ app.post('/api/upload/signed-url', uploadRateLimit, requireAuth, async (req: Aut
     res.status(413).json({ error: 'File exceeds maximum allowed size of 100 MB.' });
     return;
   }
-  const safeMime = typeof mimetype === 'string' ? mimetype : '';
+  const safeMime = typeof mimetype === 'string' ? mimetype.trim() : '';
   const policy = validateUploadPolicy(filename, safeMime, numericSize);
   if (!policy.ok) {
     res.status(policy.status || 400).json({
@@ -9281,10 +9275,15 @@ app.post('/api/upload/signed-url', uploadRateLimit, requireAuth, async (req: Aut
     return;
   }
 
+  const contentType =
+    signed.headers?.['Content-Type'] ||
+    guessMediaContentType(storedFilename, 'application/octet-stream');
+
   res.json({
     direct: true,
     provider: signed.provider || (isS3Configured() ? 's3' : 'supabase'),
     signedUrl: signed.signedUrl,
+    contentType,
     headers: signed.headers,
     storedFilename,
     url: `/uploads/${storedFilename}`,
@@ -9342,53 +9341,55 @@ app.post('/api/upload', uploadRateLimit, requireAuth, (req: AuthRequest, res: Re
 
     const policy = validateUploadPolicy(req.file.originalname, req.file.mimetype, req.file.size);
     if (!policy.ok) {
-      if (req.file.path && fs.existsSync(req.file.path)) {
-        try {
-          fs.unlinkSync(req.file.path);
-        } catch {}
-      }
       res.status(policy.status || 400).json({ error: policy.error || 'File upload rejected.' });
       return;
     }
 
-    const fileUrl = `/uploads/${req.file.filename}`;
+    const fileBuffer = req.file.buffer;
+    if (!fileBuffer || fileBuffer.length === 0) {
+      res.status(400).json({ error: 'Uploaded file buffer is empty.' });
+      return;
+    }
+
+    const rawMime = typeof req.file.mimetype === 'string' ? req.file.mimetype.trim() : '';
+    const safeFileName = buildSafeUploadFilename(req.file.originalname, rawMime);
+    const effectiveMime =
+      rawMime && rawMime !== 'application/octet-stream'
+        ? rawMime
+        : guessMediaContentType(safeFileName, 'application/octet-stream');
+
+    const fileUrl = `/uploads/${safeFileName}`;
     const isAudio = policy.kind === 'audio';
     const isImage = policy.kind === 'image';
     const isVideo = policy.kind === 'video';
 
-    let fileBuffer: Buffer | null = null;
-    if (req.file.path && fs.existsSync(req.file.path)) {
-      try {
-        fileBuffer = fs.readFileSync(req.file.path);
-      } catch (err) {
-        console.warn('[Upload] Could not read uploaded file into memory:', err);
-      }
-    }
-
     let uploadedToCloud = false;
-    if (fileBuffer && isCloudStorageConfigured()) {
+    if (isS3Configured()) {
       const cloudRes = await uploadMediaToCloudDetailed(
-        req.file.filename,
+        safeFileName,
         fileBuffer,
-        req.file.mimetype || ''
+        effectiveMime
       );
-      uploadedToCloud = cloudRes.ok;
-      if (!cloudRes.ok && isS3Configured()) {
-        if (req.file.path && fs.existsSync(req.file.path)) {
-          try {
-            fs.unlinkSync(req.file.path);
-          } catch {}
-        }
-        res.status(502).json({
+      if (!cloudRes.ok) {
+        console.error('[Upload] Yandex Object Storage PUT failed:', cloudRes.error);
+        res.status(500).json({
           error: `Ошибка загрузки в Yandex Object Storage: ${cloudRes.error || 'S3 error'}`,
         });
         return;
       }
+      uploadedToCloud = true;
+    } else if (isCloudStorageConfigured()) {
+      const cloudRes = await uploadMediaToCloudDetailed(
+        safeFileName,
+        fileBuffer,
+        effectiveMime
+      );
+      uploadedToCloud = cloudRes.ok;
     }
 
     // Persist uploaded file binary in SQLite uploaded_blobs (up to 25MB) as fallback when S3 is not configured
     try {
-      if (!isS3Configured() && fileBuffer && req.file.size <= 25 * 1024 * 1024) {
+      if (!isS3Configured() && req.file.size <= 25 * 1024 * 1024) {
         db.prepare(`
           INSERT INTO uploaded_blobs (filename, mime_type, byte_size, data)
           VALUES (?, ?, ?, ?)
@@ -9396,7 +9397,7 @@ app.post('/api/upload', uploadRateLimit, requireAuth, (req: AuthRequest, res: Re
             mime_type = excluded.mime_type,
             byte_size = excluded.byte_size,
             data = excluded.data
-        `).run(req.file.filename, req.file.mimetype || 'application/octet-stream', req.file.size, fileBuffer);
+        `).run(safeFileName, effectiveMime, req.file.size, fileBuffer);
       }
     } catch (err) {
       console.warn('[Upload] Failed to store blob in SQLite fallback table:', err);
@@ -9405,7 +9406,7 @@ app.post('/api/upload', uploadRateLimit, requireAuth, (req: AuthRequest, res: Re
     const fileId = indexUploadedMediaMetadata(
       policy.kind,
       req.file.originalname,
-      req.file.mimetype,
+      effectiveMime,
       req.file.size,
       fileUrl,
       req.user?.id || null
@@ -9415,16 +9416,16 @@ app.post('/api/upload', uploadRateLimit, requireAuth, (req: AuthRequest, res: Re
       id: fileId,
       url: fileUrl,
       filename: req.file.originalname,
-      mimetype: req.file.mimetype,
+      mimetype: effectiveMime,
       size: req.file.size,
       is_audio: isAudio,
       is_image: isImage,
       is_video: isVideo,
       storage_backend: uploadedToCloud
         ? isS3Configured()
-          ? 'yandex-s3+local'
-          : 'supabase-storage+local'
-        : 'local+sqlite',
+          ? 'yandex-s3'
+          : 'supabase-storage'
+        : 'sqlite',
     });
   });
 });

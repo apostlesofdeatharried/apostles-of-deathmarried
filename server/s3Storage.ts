@@ -324,7 +324,11 @@ export async function s3PutPublicMediaObject(
 ): Promise<boolean> {
   const cfg = getS3Config();
   if (!cfg.configured) return false;
-  const effectiveContentType = contentType || guessMediaContentType(key);
+  const trimmedType = typeof contentType === 'string' ? contentType.trim() : '';
+  const effectiveContentType =
+    trimmedType && trimmedType !== 'application/octet-stream'
+      ? trimmedType
+      : guessMediaContentType(key, 'application/octet-stream');
   const cmd = new PutObjectCommand({
     Bucket: cfg.bucket,
     Key: key,

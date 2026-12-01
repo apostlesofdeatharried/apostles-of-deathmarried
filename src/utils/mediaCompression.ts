@@ -311,6 +311,7 @@ export async function prepareAndUploadMedia(
       direct?: boolean;
       provider?: 's3' | 'supabase';
       signedUrl?: string;
+      contentType?: string;
       headers?: Record<string, string>;
       storedFilename?: string;
       error?: string;
@@ -329,13 +330,14 @@ export async function prepareAndUploadMedia(
     }
 
     if (signData.direct && signData.signedUrl && signData.storedFilename) {
-      const contentTypeHeader = signData.headers?.['Content-Type'] || mimeType;
+      const signedContentType =
+        signData.contentType || signData.headers?.['Content-Type'] || mimeType;
       const uploadHeaders: Record<string, string> =
         signData.provider === 's3'
-          ? { 'Content-Type': contentTypeHeader }
+          ? { 'Content-Type': signedContentType }
           : signData.headers
-            ? { ...signData.headers, 'Content-Type': contentTypeHeader }
-            : { 'Content-Type': contentTypeHeader, 'x-upsert': 'true' };
+            ? { ...signData.headers, 'Content-Type': signedContentType }
+            : { 'Content-Type': signedContentType, 'x-upsert': 'true' };
 
       const putRes = await fetch(signData.signedUrl, {
         method: 'PUT',
@@ -358,7 +360,7 @@ export async function prepareAndUploadMedia(
         body: JSON.stringify({
           storedFilename: signData.storedFilename,
           originalName: fileToUpload.name,
-          mimetype: mimeType,
+          mimetype: signedContentType,
           size: fileToUpload.size,
         }),
       });

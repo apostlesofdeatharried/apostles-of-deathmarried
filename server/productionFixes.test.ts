@@ -1080,6 +1080,133 @@ describe('Production fixes: profile email verification, notifications, fast reve
       }
     }
   });
+
+  it('11. POST /api/upload uses memoryStorage -> Yandex S3 PutObjectCommand (zero disk write, HTTP 500 on S3 failure) and syncs signed-url contentType', async () => {
+    const fsMod = await import('fs');
+    const pathMod = await import('path');
+    const cloudSyncMod = await import('./cloudSync.js');
+    const envBackup = {
+      S3_ENDPOINT: process.env.S3_ENDPOINT,
+      S3_REGION: process.env.S3_REGION,
+      S3_BUCKET: process.env.S3_BUCKET,
+      S3_ACCESS_KEY_ID: process.env.S3_ACCESS_KEY_ID,
+      S3_SECRET_ACCESS_KEY: process.env.S3_SECRET_ACCESS_KEY,
+      S3_PUBLIC_BASE_URL: process.env.S3_PUBLIC_BASE_URL,
+    };
+
+    const publicUploadsDir = pathMod.default.resolve(process.cwd(), 'public', 'uploads');
+    const diskFilesBefore = fsMod.default.existsSync(publicUploadsDir)
+      ? new Set(fsMod.default.readdirSync(publicUploadsDir))
+      : new Set<string>();
+
+    try {
+      // Configure S3_* with leading/trailing spaces to verify .trim() handling
+      process.env.S3_ENDPOINT = '  https://storage.yandexcloud.net  ';
+      process.env.S3_REGION = '  ru-central1  ';
+      process.env.S3_BUCKET = '  apostles-prod-s3  ';
+      process.env.S3_ACCESS_KEY_ID = '  s3_key  ';
+      process.env.S3_SECRET_ACCESS_KEY = '  s3_secret  ';
+      process.env.S3_PUBLIC_BASE_URL = '  https://storage.yandexcloud.net/apostles-prod-s3  ';
+
+      const s3Puts: any[] = [];
+      let failNextPut = false;
+
+      cloudSyncMod._configureCloudSyncForTests({
+        s3SendImpl: async (cmd: any) => {
+          const name = cmd?.constructor?.name || '';
+          const input = cmd?.input || {};
+          if (name === 'PutObjectCommand') {
+            if (failNextPut && String(input.Key || '').startsWith('uploads/')) {
+              throw new Error('AccessDenied: mock S3 put failure');
+            }
+            if (String(input.Key || '').startsWith('uploads/')) {
+              s3Puts.push(input);
+            }
+            return { $metadata: { httpStatusCode: 200 }, ETag: '"etag-upload-1"' };
+          }
+          if (name === 'GetObjectCommand') {
+            const err: any = new Error('NoSuchKey');
+            err.name = 'NoSuchKey';
+            err.$metadata = { httpStatusCode: 404 };
+            throw err;
+          }
+          return { $metadata: { httpStatusCode: 200 } };
+        },
+      });
+
+      // 1. POST /api/upload uploads MP3 via memoryStorage directly to S3 PutObjectCommand
+      const mp3Bytes = Buffer.from('ID3-mock-audio-payload');
+      const fd = new FormData();
+      fd.append('file', new Blob([mp3Bytes], { type: 'application/octet-stream' }), 'новый сингл.mp3');
+
+      const uploadRes = await fetch(`${baseUrl}/api/upload`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminToken}` },
+        body: fd,
+      });
+      assert.equal(uploadRes.status, 200);
+      const uploadJson = (await uploadRes.json()) as any;
+      assert.equal(uploadJson.storage_backend, 'yandex-s3');
+      assert.equal(uploadJson.mimetype, 'audio/mpeg');
+      assert.ok(String(uploadJson.url).startsWith('/uploads/'));
+      assert.ok(String(uploadJson.url).endsWith('.mp3'));
+
+      assert.equal(s3Puts.length, 1);
+      assert.equal(s3Puts[0].Bucket, 'apostles-prod-s3');
+      assert.equal(s3Puts[0].Key, uploadJson.url.replace(/^\//, ''));
+      assert.equal(s3Puts[0].ContentType, 'audio/mpeg');
+      assert.equal(s3Puts[0].ACL, 'public-read');
+      assert.deepEqual(Buffer.from(s3Puts[0].Body), mp3Bytes);
+
+      // Verify zero files written to local public/uploads directory
+      const diskFilesAfter = fsMod.default.existsSync(publicUploadsDir)
+        ? fsMod.default.readdirSync(publicUploadsDir)
+        : [];
+      const newDiskFiles = diskFilesAfter.filter((f) => !diskFilesBefore.has(f));
+      assert.equal(newDiskFiles.length, 0, 'No files may be written to local uploads directory');
+
+      // 2. When S3 PutObjectCommand throws, POST /api/upload returns HTTP 500 with error text and no fake url
+      failNextPut = true;
+      const fdFail = new FormData();
+      fdFail.append('file', new Blob([mp3Bytes], { type: 'audio/mpeg' }), 'fail_track.mp3');
+      const failRes = await fetch(`${baseUrl}/api/upload`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminToken}` },
+        body: fdFail,
+      });
+      assert.equal(failRes.status, 500);
+      const failJson = (await failRes.json()) as any;
+      assert.ok(String(failJson.error || '').includes('AccessDenied: mock S3 put failure'));
+      assert.equal(failJson.url, undefined);
+
+      // 3. POST /api/upload/signed-url returns synchronized contentType and headers['Content-Type']
+      const signRes = await fetch(`${baseUrl}/api/upload/signed-url`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          filename: 'direct_track.mp3',
+          mimetype: '',
+          size: 5 * 1024 * 1024,
+        }),
+      });
+      assert.equal(signRes.status, 200);
+      const signJson = (await signRes.json()) as any;
+      assert.equal(signJson.direct, true);
+      assert.equal(signJson.provider, 's3');
+      assert.equal(signJson.contentType, 'audio/mpeg');
+      assert.equal(signJson.headers?.['Content-Type'], 'audio/mpeg');
+      assert.equal(signJson.headers?.['x-amz-acl'], undefined);
+    } finally {
+      cloudSyncMod._configureCloudSyncForTests();
+      for (const [k, v] of Object.entries(envBackup)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
 });
 
 
