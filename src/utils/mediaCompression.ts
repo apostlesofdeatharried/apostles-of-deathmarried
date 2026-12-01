@@ -225,10 +225,13 @@ export function toSafeAsciiUploadFile(file: File, mimeType: string): File {
   });
 }
 
+export const DIRECT_S3_THRESHOLD_BYTES = 4 * 1024 * 1024; // 4 MB
+
 /**
  * Validates audio (MP3/OGG/M4A <= 12MB), compresses images to WebP via <canvas>,
- * sanitizes filenames to ASCII, and uploads via Yandex S3 presigned URL
- * (with automatic /api/upload multipart fallback if direct PUT fails).
+ * sanitizes filenames to ASCII, and routes uploads smartly:
+ * - <= 4 MB: directly via POST /api/upload (server -> Yandex S3, bypassing browser CORS)
+ * - > 4 MB: directly to Yandex S3 via presigned PUT URL (exact signed Content-Type, no ACL)
  */
 export async function prepareAndUploadMedia(
   rawFile: File,
@@ -292,12 +295,8 @@ export async function prepareAndUploadMedia(
   const mimeType = resolveUploadMimeType(compressedFile);
   const fileToUpload = toSafeAsciiUploadFile(compressedFile, mimeType);
 
-  // Step 1: Try direct presigned S3 upload first (bypasses serverless body limit)
-  let uploadedToCloudStorage = false;
-  let signPolicyRejected = false;
-  let directFailureReason = '';
-
-  try {
+  // Branch A: Files > 4 MB upload directly via presigned S3 PUT URL (bypasses Vercel 4.5 MB limit)
+  if (fileToUpload.size > DIRECT_S3_THRESHOLD_BYTES) {
     const signRes = await options.authFetch('/api/upload/signed-url', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -307,7 +306,9 @@ export async function prepareAndUploadMedia(
         size: fileToUpload.size,
       }),
     });
-    const signData = (await signRes.json().catch(() => ({}))) as {
+
+    const signRaw = await signRes.text().catch(() => '');
+    let signData = {} as {
       direct?: boolean;
       provider?: 's3' | 'supabase';
       signedUrl?: string;
@@ -315,17 +316,24 @@ export async function prepareAndUploadMedia(
       headers?: Record<string, string>;
       storedFilename?: string;
       error?: string;
+      reason?: string;
     };
+    if (signRaw) {
+      try {
+        signData = JSON.parse(signRaw);
+      } catch {}
+    }
 
     if (!signRes.ok) {
-      if ([400, 401, 403, 413].includes(signRes.status)) {
-        signPolicyRejected = true;
-      }
+      const signErrText =
+        (typeof signData.error === 'string' && signData.error.trim()) ||
+        (signRaw && !signRaw.trimStart().startsWith('<') ? signRaw.trim().slice(0, 300) : '');
       throw new Error(
-        signData.error ||
-          (lang === 'ru'
-            ? `Ошибка подготовки загрузки (HTTP ${signRes.status}).`
-            : `Upload initialization failed (HTTP ${signRes.status}).`)
+        signErrText
+          ? `${signErrText} (HTTP ${signRes.status})`
+          : lang === 'ru'
+            ? `Ошибка подготовки прямой загрузки (HTTP ${signRes.status}).`
+            : `Upload initialization failed (HTTP ${signRes.status}).`
       );
     }
 
@@ -339,20 +347,30 @@ export async function prepareAndUploadMedia(
             ? { ...signData.headers, 'Content-Type': signedContentType }
             : { 'Content-Type': signedContentType, 'x-upsert': 'true' };
 
-      const putRes = await fetch(signData.signedUrl, {
-        method: 'PUT',
-        headers: uploadHeaders,
-        body: fileToUpload,
-      });
-      if (!putRes.ok) {
-        const putErrText = (await putRes.text().catch(() => '')).trim().slice(0, 200);
+      let putRes: Response;
+      try {
+        putRes = await fetch(signData.signedUrl, {
+          method: 'PUT',
+          headers: uploadHeaders,
+          body: fileToUpload,
+        });
+      } catch (networkErr: any) {
+        const netMsg = networkErr?.message || String(networkErr || 'Failed to fetch');
         throw new Error(
           lang === 'ru'
-            ? `Ошибка облачного хранилища (HTTP ${putRes.status})${putErrText ? `: ${putErrText}` : '.'}`
-            : `Cloud storage upload failed (HTTP ${putRes.status})${putErrText ? `: ${putErrText}` : '.'}`
+            ? `Ошибка прямой загрузки в Yandex Object Storage: ${netMsg}`
+            : `Direct Yandex Object Storage PUT failed: ${netMsg}`
         );
       }
-      uploadedToCloudStorage = true;
+
+      if (!putRes.ok) {
+        const putErrText = (await putRes.text().catch(() => '')).trim().slice(0, 300);
+        throw new Error(
+          lang === 'ru'
+            ? `Ошибка загрузки в Yandex S3 (HTTP ${putRes.status})${putErrText ? `: ${putErrText}` : ''}`
+            : `Yandex S3 upload failed (HTTP ${putRes.status})${putErrText ? `: ${putErrText}` : ''}`
+        );
+      }
 
       const completeRes = await options.authFetch('/api/upload/complete', {
         method: 'POST',
@@ -364,36 +382,39 @@ export async function prepareAndUploadMedia(
           size: fileToUpload.size,
         }),
       });
-      const completeData = (await completeRes.json().catch(() => ({}))) as Partial<UploadedMediaResult> & {
-        error?: string;
-      };
+      const completeRaw = await completeRes.text().catch(() => '');
+      let completeData = {} as Partial<UploadedMediaResult> & { error?: string };
+      if (completeRaw) {
+        try {
+          completeData = JSON.parse(completeRaw);
+        } catch {}
+      }
       if (!completeRes.ok || !completeData.url) {
+        const completeErrText =
+          (typeof completeData.error === 'string' && completeData.error.trim()) ||
+          (completeRaw && !completeRaw.trimStart().startsWith('<') ? completeRaw.trim().slice(0, 300) : '');
         throw new Error(
-          completeData.error ||
-            (lang === 'ru'
-              ? `Файл загружен в облако, но не удалось зарегистрировать запись (HTTP ${completeRes.status}).`
-              : `Uploaded to cloud storage, but failed to register metadata (HTTP ${completeRes.status}).`)
+          completeErrText
+            ? `${completeErrText} (HTTP ${completeRes.status})`
+            : lang === 'ru'
+              ? `Файл загружен в S3, но не удалось зарегистрировать запись (HTTP ${completeRes.status}).`
+              : `Uploaded to S3, but failed to register metadata (HTTP ${completeRes.status}).`
         );
       }
+
       return {
         url: completeData.url,
         filename: completeData.filename || fileToUpload.name,
-        mimetype: completeData.mimetype || mimeType,
+        mimetype: completeData.mimetype || signedContentType,
         size: completeData.size ?? fileToUpload.size,
         is_audio: completeData.is_audio ?? isAudio,
         is_image: completeData.is_image ?? isImage,
         is_video: completeData.is_video ?? isVideo,
       };
     }
-  } catch (directErr: any) {
-    directFailureReason = directErr?.message || String(directErr || '');
-    if (uploadedToCloudStorage || signPolicyRejected) {
-      throw directErr;
-    }
-    console.warn('[MediaUpload] Direct presigned PUT failed, falling back to /api/upload:', directFailureReason);
   }
 
-  // Step 2: Automatic fallback via POST /api/upload (FormData -> Node.js S3 PutObjectCommand)
+  // Branch B: Files <= 4 MB (or local dev without cloud direct sign) go directly through POST /api/upload (server -> S3, bypassing browser CORS)
   const fd = new FormData();
   fd.append('file', fileToUpload, fileToUpload.name);
   const res = await options.authFetch('/api/upload', {
@@ -415,16 +436,11 @@ export async function prepareAndUploadMedia(
     (rawText && !rawText.trimStart().startsWith('<') ? rawText.trim().slice(0, 300) : '');
 
   if (res.status === 413) {
-    const fallbackNote = directFailureReason
-      ? lang === 'ru'
-        ? ` Прямая S3-загрузка ранее не удалась: ${directFailureReason}`
-        : ` Direct S3 PUT also failed: ${directFailureReason}`
-      : '';
     throw new Error(
-      (serverErrorText ||
+      serverErrorText ||
         (lang === 'ru'
-          ? 'Файл слишком большой для прямого серверного запроса (лимит хостинга ~4.5 МБ).'
-          : 'File exceeds direct serverless upload limit (~4.5 MB).')) + fallbackNote
+          ? 'Файл превышает лимит серверного запроса (HTTP 413, ~4.5 МБ).'
+          : 'File exceeds direct serverless upload limit (HTTP 413, ~4.5 MB).')
     );
   }
 
@@ -433,8 +449,8 @@ export async function prepareAndUploadMedia(
       serverErrorText
         ? `${serverErrorText} (HTTP ${res.status})`
         : lang === 'ru'
-          ? `Ошибка серверной загрузки (HTTP ${res.status})`
-          : `Server upload error (HTTP ${res.status})`
+          ? `Ошибка загрузки файла на сервер (HTTP ${res.status})`
+          : `Server upload failed (HTTP ${res.status})`
     );
   }
 

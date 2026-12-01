@@ -30,6 +30,7 @@ import {
   buildCustomShieldValue,
   parseCustomShieldValue,
 } from './logic';
+import { prepareAndUploadMedia, DIRECT_S3_THRESHOLD_BYTES } from './mediaCompression';
 
 test('calculateLevelFromXp maps balanced XP thresholds smoothly without multi-level jumps', () => {
   const lvl1 = calculateLevelFromXp(0);
@@ -405,6 +406,137 @@ test('buildCustomShieldValue and parseCustomShieldValue round-trip safely and re
   assert.equal(parseCustomShieldValue('shield_apostol'), null);
   assert.equal(parseCustomShieldValue('cshield:{broken json'), null);
   assert.equal(parseCustomShieldValue(null), null);
+});
+
+test('prepareAndUploadMedia routes <=4MB directly to /api/upload and >4MB to presigned S3 PUT with real error surfacing', async () => {
+  // 1. File <= 4 MB (2 MB MP3 with Cyrillic filename & empty MIME) -> directly calls POST /api/upload
+  const smallCalls: string[] = [];
+  const smallFile = new File([new Uint8Array(2 * 1024 * 1024)], 'тест трек.mp3', { type: '' });
+
+  const smallRes = await prepareAndUploadMedia(smallFile, {
+    imageMode: 'artwork',
+    lang: 'ru',
+    authFetch: async (url, init) => {
+      smallCalls.push(url);
+      assert.equal(url, '/api/upload');
+      assert.equal(init?.method, 'POST');
+      const fd = init?.body as FormData;
+      const uploadedFile = fd.get('file') as File;
+      assert.equal(uploadedFile.name, 'test_trek.mp3');
+      assert.equal(uploadedFile.type, 'audio/mpeg');
+      return new Response(
+        JSON.stringify({
+          url: '/uploads/123_test_trek.mp3',
+          filename: 'test_trek.mp3',
+          mimetype: 'audio/mpeg',
+          size: smallFile.size,
+          is_audio: true,
+        }),
+        { status: 200 }
+      );
+    },
+  });
+  assert.deepEqual(smallCalls, ['/api/upload']);
+  assert.equal(smallRes.url, '/uploads/123_test_trek.mp3');
+
+  // 2. File <= 4 MB server 500 error -> throws real error message & status (never fake success)
+  await assert.rejects(
+    () =>
+      prepareAndUploadMedia(smallFile, {
+        imageMode: 'artwork',
+        lang: 'ru',
+        authFetch: async () =>
+          new Response(JSON.stringify({ error: 'Yandex S3 AccessDenied' }), { status: 500 }),
+      }),
+    /Yandex S3 AccessDenied.*500/
+  );
+
+  // 3. File > 4 MB (5 MB MP3) -> calls /api/upload/signed-url, PUT presignedUrl with exact Content-Type, then /api/upload/complete
+  const bigCalls: string[] = [];
+  const bigSize = DIRECT_S3_THRESHOLD_BYTES + 1024 * 1024;
+  const bigFile = new File([new Uint8Array(bigSize)], 'большой сингл.mp3', { type: '' });
+
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      bigCalls.push(`PUT:${url}`);
+      assert.equal(init?.method, 'PUT');
+      const hdrs = init?.headers as Record<string, string>;
+      assert.equal(hdrs['Content-Type'], 'audio/mpeg');
+      assert.equal(hdrs['x-amz-acl'], undefined);
+      return new Response(null, { status: 200 });
+    };
+
+    const bigRes = await prepareAndUploadMedia(bigFile, {
+      imageMode: 'artwork',
+      lang: 'ru',
+      authFetch: async (url) => {
+        bigCalls.push(url);
+        if (url === '/api/upload/signed-url') {
+          return new Response(
+            JSON.stringify({
+              direct: true,
+              provider: 's3',
+              signedUrl: 'https://storage.yandexcloud.net/bucket/uploads/big.mp3?X-Amz-Signature=abc',
+              contentType: 'audio/mpeg',
+              headers: { 'Content-Type': 'audio/mpeg' },
+              storedFilename: 'big.mp3',
+            }),
+            { status: 200 }
+          );
+        }
+        if (url === '/api/upload/complete') {
+          return new Response(
+            JSON.stringify({
+              url: '/uploads/big.mp3',
+              filename: 'bolshoy_singl.mp3',
+              mimetype: 'audio/mpeg',
+              size: bigSize,
+              is_audio: true,
+            }),
+            { status: 200 }
+          );
+        }
+        throw new Error(`Unexpected call: ${url}`);
+      },
+    });
+
+    assert.deepEqual(bigCalls, [
+      '/api/upload/signed-url',
+      'PUT:https://storage.yandexcloud.net/bucket/uploads/big.mp3?X-Amz-Signature=abc',
+      '/api/upload/complete',
+    ]);
+    assert.equal(bigRes.url, '/uploads/big.mp3');
+
+    // 4. File > 4 MB presigned PUT HTTP 403 -> surfaces real status & S3 error text (never fake success or /api/upload 413)
+    globalThis.fetch = async () => new Response('<Error><Code>SignatureDoesNotMatch</Code></Error>', { status: 403 });
+    await assert.rejects(
+      () =>
+        prepareAndUploadMedia(bigFile, {
+          imageMode: 'artwork',
+          lang: 'ru',
+          authFetch: async (url) => {
+            if (url === '/api/upload/signed-url') {
+              return new Response(
+                JSON.stringify({
+                  direct: true,
+                  provider: 's3',
+                  signedUrl: 'https://storage.yandexcloud.net/bucket/uploads/big.mp3',
+                  contentType: 'audio/mpeg',
+                  storedFilename: 'big.mp3',
+                }),
+                { status: 200 }
+              );
+            }
+            throw new Error(`Should not call ${url}`);
+          },
+        }),
+      /HTTP 403.*SignatureDoesNotMatch/
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 
