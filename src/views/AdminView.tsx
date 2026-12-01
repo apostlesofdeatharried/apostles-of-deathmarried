@@ -204,6 +204,18 @@ export const AdminView: React.FC = () => {
   const [savingSingle, setSavingSingle] = useState(false);
   const [savingTrack, setSavingTrack] = useState(false);
   const [healthStatus, setHealthStatus] = useState<any>(null);
+  const [migratingToS3, setMigratingToS3] = useState(false);
+  const [s3MigrationReport, setS3MigrationReport] = useState<{
+    ok?: boolean;
+    db_migrated?: boolean;
+    db_source?: string;
+    db_bytes?: number;
+    total_found?: number;
+    migrated?: number;
+    skipped?: number;
+    errors?: Array<{ key: string; error: string }>;
+    error?: string;
+  } | null>(null);
 
   // Album Form State
   const [editingAlbumId, setEditingAlbumId] = useState<string | null>(null);
@@ -596,6 +608,42 @@ export const AdminView: React.FC = () => {
       }
     } catch (e: any) {
       setErrorMessage(e?.message || 'Ошибка сети');
+    }
+  };
+
+  const handleMigrateSupabaseToS3 = async () => {
+    if (!isAdmin || migratingToS3) return;
+    setMigratingToS3(true);
+    setErrorMessage(null);
+    setStatusMessage(
+      lang === 'ru'
+        ? 'Перенос базы apostles.db и медиафайлов в Yandex S3...'
+        : 'Migrating database and media files to Yandex S3...'
+    );
+    try {
+      const res = await authFetch('/api/admin/migrate-supabase-to-s3', {
+        method: 'POST',
+      });
+      const data = await safeJson<any>(res, {});
+      if (!res.ok) {
+        const errMsg = data?.error || `HTTP ${res.status}`;
+        setS3MigrationReport({ ok: false, error: errMsg });
+        setErrorMessage(errMsg);
+        return;
+      }
+      setS3MigrationReport(data);
+      setStatusMessage(
+        lang === 'ru'
+          ? `Перенос в Yandex S3 завершён: перенесено ${data.migrated ?? 0}, пропущено ${data.skipped ?? 0}, ошибок ${(data.errors || []).length}.`
+          : `Yandex S3 migration finished: migrated ${data.migrated ?? 0}, skipped ${data.skipped ?? 0}, errors ${(data.errors || []).length}.`
+      );
+      fetchAdminData();
+    } catch (e: any) {
+      const errMsg = e?.message || 'Ошибка сети при переносе в Yandex S3';
+      setS3MigrationReport({ ok: false, error: errMsg });
+      setErrorMessage(errMsg);
+    } finally {
+      setMigratingToS3(false);
     }
   };
 
@@ -2319,6 +2367,70 @@ export const AdminView: React.FC = () => {
                 />
               </div>
             </div>
+
+            {isAdmin && (
+              <div className="pt-3 border-t border-white/[0.06] flex flex-col gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="font-mono text-[11px] text-ash/80">
+                    {lang === 'ru'
+                      ? 'Одноразовый перенос текущей БД (db/apostles.db) и всех медиафайлов в Yandex Object Storage (uploads/...).'
+                      : 'One-time migration of current DB and all media files from Supabase to Yandex Object Storage.'}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleMigrateSupabaseToS3}
+                    disabled={migratingToS3}
+                    className="inline-flex items-center gap-2 font-mono text-[11px] uppercase tracking-wider px-4 py-2 rounded-lg border border-amber-700/60 bg-amber-950/30 hover:bg-amber-950/55 text-amber-200 transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <RotateCcw className={`w-3.5 h-3.5 ${migratingToS3 ? 'animate-spin' : ''}`} />
+                    <span>
+                      {migratingToS3
+                        ? lang === 'ru'
+                          ? 'Перенос в Yandex S3...'
+                          : 'Migrating to Yandex S3...'
+                        : 'Перенести базу и файлы из Supabase в Yandex S3'}
+                    </span>
+                  </button>
+                </div>
+
+                {s3MigrationReport && (
+                  <div
+                    className={`rounded-lg border p-3.5 font-mono text-[11px] space-y-1.5 ${
+                      s3MigrationReport.error || (s3MigrationReport.errors && s3MigrationReport.errors.length > 0)
+                        ? 'bg-amber-950/20 border-amber-800/50 text-amber-200'
+                        : 'bg-green-950/20 border-green-800/50 text-green-200'
+                    }`}
+                  >
+                    {s3MigrationReport.error ? (
+                      <div>Ошибка переноса: {s3MigrationReport.error}</div>
+                    ) : (
+                      <>
+                        <div className="flex flex-wrap gap-x-5 gap-y-1">
+                          <span>
+                            БД (db/apostles.db): {s3MigrationReport.db_migrated ? 'перенесена' : 'нет'} (
+                            {s3MigrationReport.db_source || 'local'},{' '}
+                            {((s3MigrationReport.db_bytes || 0) / 1024).toFixed(1)} КБ)
+                          </span>
+                          <span>Найдено файлов: {s3MigrationReport.total_found ?? 0}</span>
+                          <span>Перенесено: {s3MigrationReport.migrated ?? 0}</span>
+                          <span>Пропущено (уже в S3): {s3MigrationReport.skipped ?? 0}</span>
+                          <span>Ошибок: {(s3MigrationReport.errors || []).length}</span>
+                        </div>
+                        {s3MigrationReport.errors && s3MigrationReport.errors.length > 0 && (
+                          <ul className="list-disc pl-5 text-[10px] text-amber-300/90 space-y-0.5 max-h-32 overflow-y-auto pt-1">
+                            {s3MigrationReport.errors.map((errItem, idx) => (
+                              <li key={`${errItem.key}-${idx}`}>
+                                {errItem.key}: {errItem.error}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Files List */}
@@ -2777,10 +2889,12 @@ export const AdminView: React.FC = () => {
           </div>
 
           {healthStatus && (
-            <div className="bg-[#100f13] border border-white/[0.08] p-5 rounded-xl space-y-3 font-mono text-xs">
+            <div className="bg-[#100f13] border border-white/[0.08] p-5 rounded-xl space-y-4 font-mono text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] pb-2.5">
                 <span className="uppercase tracking-wider text-bone">
-                  {lang === 'ru' ? 'Хранилище и синхронизация Supabase' : 'Storage & Supabase Cloud Sync'}
+                  {lang === 'ru'
+                    ? 'Хранилище и синхронизация (Yandex S3 / Supabase)'
+                    : 'Storage & Cloud Sync (Yandex S3 / Supabase)'}
                 </span>
                 <span
                   className={`px-2 py-0.5 rounded text-[10px] uppercase border ${
@@ -2789,9 +2903,17 @@ export const AdminView: React.FC = () => {
                       : 'bg-yellow-950/40 border-yellow-700/60 text-yellow-300'
                   }`}
                 >
-                  {healthStatus.cloud_persistence_enabled
-                    ? (lang === 'ru' ? 'Supabase подключён' : 'Supabase Connected')
-                    : (lang === 'ru' ? 'Локальный режим SQLite' : 'Local SQLite Mode')}
+                  {healthStatus.s3Configured
+                    ? lang === 'ru'
+                      ? 'Yandex Object Storage подключён'
+                      : 'Yandex Object Storage Connected'
+                    : healthStatus.supabaseConfigured
+                      ? lang === 'ru'
+                        ? 'Supabase подключён (фоллбэк)'
+                        : 'Supabase Connected (Fallback)'
+                      : lang === 'ru'
+                        ? 'Локальный режим SQLite'
+                        : 'Local SQLite Mode'}
                 </span>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-[11px] text-ash">
@@ -2800,20 +2922,92 @@ export const AdminView: React.FC = () => {
                   <span className="text-ivory">{healthStatus.storage_mode}</span>
                 </div>
                 <div>
-                  <span className="text-ash/60 block">{lang === 'ru' ? 'Прямая загрузка MP3 в облако:' : 'Direct Cloud MP3 Upload:'}</span>
+                  <span className="text-ash/60 block">
+                    {lang === 'ru' ? 'Прямая загрузка MP3 в облако:' : 'Direct Cloud MP3 Upload:'}
+                  </span>
                   <span className="text-ivory">
                     {healthStatus.direct_media_upload_enabled
-                      ? (lang === 'ru' ? 'Активна (аудио до 12 МБ)' : 'Active (audio up to 12 MB)')
-                      : (lang === 'ru' ? 'Ожидает ключи Supabase' : 'Requires Supabase env keys')}
+                      ? lang === 'ru'
+                        ? `Активна (${healthStatus.s3Bucket || healthStatus.storage_bucket || 'S3'})`
+                        : `Active (${healthStatus.s3Bucket || healthStatus.storage_bucket || 'S3'})`
+                      : lang === 'ru'
+                        ? 'Ожидает ключи S3 / Supabase'
+                        : 'Requires S3 / Supabase env keys'}
                   </span>
                 </div>
                 <div>
-                  <span className="text-ash/60 block">{lang === 'ru' ? 'Последний облачный бэкап:' : 'Last Cloud Backup:'}</span>
+                  <span className="text-ash/60 block">
+                    {lang === 'ru' ? 'Последний облачный бэкап:' : 'Last Cloud Backup:'}
+                  </span>
                   <span className="text-ivory">
                     {healthStatus.last_backup_at ? formatAdminDate(healthStatus.last_backup_at) : '—'}
                   </span>
                 </div>
               </div>
+
+              {isAdmin && (
+                <div className="pt-3 border-t border-white/[0.06] space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <span className="text-[11px] text-ash/80">
+                      {lang === 'ru'
+                        ? 'Перенос apostles.db (private) и всех медиафайлов (uploads/..., public-read) в Yandex Object Storage.'
+                        : 'Migrate apostles.db and all media files to Yandex Object Storage.'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleMigrateSupabaseToS3}
+                      disabled={migratingToS3}
+                      className="inline-flex items-center gap-2 font-mono text-[11px] uppercase tracking-wider px-4 py-2 rounded-lg border border-amber-700/60 bg-amber-950/30 hover:bg-amber-950/55 text-amber-200 transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <RotateCcw className={`w-3.5 h-3.5 ${migratingToS3 ? 'animate-spin' : ''}`} />
+                      <span>
+                        {migratingToS3
+                          ? lang === 'ru'
+                            ? 'Перенос в Yandex S3...'
+                            : 'Migrating...'
+                          : 'Перенести базу и файлы из Supabase в Yandex S3'}
+                      </span>
+                    </button>
+                  </div>
+
+                  {s3MigrationReport && (
+                    <div
+                      className={`rounded-lg border p-3.5 text-[11px] space-y-1.5 ${
+                        s3MigrationReport.error || (s3MigrationReport.errors && s3MigrationReport.errors.length > 0)
+                          ? 'bg-amber-950/20 border-amber-800/50 text-amber-200'
+                          : 'bg-green-950/20 border-green-800/50 text-green-200'
+                      }`}
+                    >
+                      {s3MigrationReport.error ? (
+                        <div>Ошибка переноса: {s3MigrationReport.error}</div>
+                      ) : (
+                        <>
+                          <div className="flex flex-wrap gap-x-5 gap-y-1">
+                            <span>
+                              БД (db/apostles.db): {s3MigrationReport.db_migrated ? 'перенесена' : 'нет'} (
+                              {s3MigrationReport.db_source || 'local'},{' '}
+                              {((s3MigrationReport.db_bytes || 0) / 1024).toFixed(1)} КБ)
+                            </span>
+                            <span>Найдено файлов: {s3MigrationReport.total_found ?? 0}</span>
+                            <span>Перенесено: {s3MigrationReport.migrated ?? 0}</span>
+                            <span>Пропущено (уже в S3): {s3MigrationReport.skipped ?? 0}</span>
+                            <span>Ошибок: {(s3MigrationReport.errors || []).length}</span>
+                          </div>
+                          {s3MigrationReport.errors && s3MigrationReport.errors.length > 0 && (
+                            <ul className="list-disc pl-5 text-[10px] text-amber-300/90 space-y-0.5 max-h-32 overflow-y-auto pt-1">
+                              {s3MigrationReport.errors.map((errItem, idx) => (
+                                <li key={`${errItem.key}-${idx}`}>
+                                  {errItem.key}: {errItem.error}
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </motion.div>

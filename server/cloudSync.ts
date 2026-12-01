@@ -8,6 +8,20 @@ import {
   checkpointDatabase,
 } from './db.js';
 import { transliterateToAsciiSlug } from '../src/utils/logic.js';
+import {
+  isS3Configured,
+  getS3Config,
+  getS3Bucket,
+  buildSafeS3MediaKey,
+  guessMediaContentType,
+  s3PutPrivateObject,
+  s3GetObject,
+  s3PutPublicMediaObject,
+  s3DeleteObject,
+  s3CreatePresignedMediaPutUrl,
+  _configureS3ForTests,
+  type S3CommandSendOverride,
+} from './s3Storage.js';
 
 const DEFAULT_BUCKET_NAME = 'apostles-archive-persistence';
 const DB_OBJECT_PATH = 'db/apostles.db';
@@ -78,6 +92,20 @@ export function isSupabaseConfigured(): boolean {
     process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()
   );
 }
+
+export function isCloudStorageConfigured(): boolean {
+  return isS3Configured() || isSupabaseConfigured();
+}
+
+export function getSupabaseBucketName(): string {
+  return getBucketName();
+}
+
+export function getCloudFetchImpl(): typeof fetch {
+  return hooks.fetchImpl;
+}
+
+export { isS3Configured };
 
 function getSupabaseKey(): string {
   return (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
@@ -167,13 +195,13 @@ export async function ensureBucketExists(): Promise<void> {
 }
 
 async function uploadCurrentDatabaseInternal(): Promise<SyncPushResult> {
-  if (!isSupabaseConfigured()) {
-    return { ok: false, error: 'Supabase Storage is not configured' };
+  if (!isCloudStorageConfigured()) {
+    return { ok: false, error: 'Cloud storage is not configured' };
   }
 
   // If no cold-start check has verified the remote DB yet, pull state before ever allowing an upload.
   if (cloudRestoreStatus === 'skipped') {
-    await pullDatabaseFromSupabaseInternal({ force: true });
+    await pullDatabaseFromCloudInternal({ force: true });
   }
 
   // Protection against overwriting the live remote DB with an empty local DB after failed/timed-out restore.
@@ -183,12 +211,6 @@ async function uploadCurrentDatabaseInternal(): Promise<SyncPushResult> {
     console.error(`[CloudSync] ${errMsg}`);
     return { ok: false, error: errMsg };
   }
-
-  const baseUrl = getSupabaseBaseUrl();
-  const bucketName = getBucketName();
-  const objectUrl = `${baseUrl}/storage/v1/object/${encodeURIComponent(bucketName)}/${encodeObjectPath(DB_OBJECT_PATH)}`;
-
-  await ensureBucketExists();
 
   let buffer: Buffer;
   try {
@@ -202,6 +224,54 @@ async function uploadCurrentDatabaseInternal(): Promise<SyncPushResult> {
 
   const localSha = computeSha256(buffer);
   const maxAttempts = 2;
+
+  if (isS3Configured()) {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const res = await s3PutPrivateObject(DB_OBJECT_PATH, buffer, 'application/octet-stream', 30000);
+        if (res.ok) {
+          const now = Date.now();
+          lastBackupAt = now;
+          lastBackupError = null;
+          lastSyncedSha256 = localSha;
+          lastSyncedEtag = res.etag || null;
+          lastSyncedModified = new Date(now).toUTCString();
+          lastSyncCheckedAt = now;
+          lastCloudFreshCheckAt = now;
+          isCloudRestored = true;
+          cloudRestoreStatus = 'restored';
+          cloudRestoreError = null;
+
+          return {
+            ok: true,
+            status: res.status || 200,
+            bytes: buffer.length,
+          };
+        }
+        const errMsg = res.error || 'S3 backup upload failed';
+        lastBackupError = errMsg;
+        return { ok: false, status: res.status, error: errMsg };
+      } catch (err: any) {
+        const httpStatus = err?.$metadata?.httpStatusCode;
+        const errMsg = err instanceof Error ? err.message : 'S3 backup network error';
+        const isRetryable = !httpStatus || httpStatus >= 500 || httpStatus === 429;
+        if (isRetryable && attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 250));
+          continue;
+        }
+        lastBackupError = errMsg;
+        console.error('[CloudSync] Failed to push database snapshot to Yandex S3:', errMsg);
+        return { ok: false, status: httpStatus, error: errMsg };
+      }
+    }
+    return { ok: false, error: lastBackupError || 'Unknown S3 backup error' };
+  }
+
+  const baseUrl = getSupabaseBaseUrl();
+  const bucketName = getBucketName();
+  const objectUrl = `${baseUrl}/storage/v1/object/${encodeURIComponent(bucketName)}/${encodeObjectPath(DB_OBJECT_PATH)}`;
+
+  await ensureBucketExists();
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
@@ -281,18 +351,15 @@ function applyDownloadedDatabaseBuffer(buffer: Buffer): boolean {
 }
 
 /**
- * Strictly READ-ONLY pull of `db/apostles.db` from Supabase Storage.
+ * Strictly READ-ONLY pull of `db/apostles.db` from primary cloud storage (Yandex S3 or Supabase fallback).
  * - NEVER uploads/overwrites `db/apostles.db` (safe for GET requests on cold/warm Vercel instances).
- * - Downloads directly without an extra ensureBucketExists() round-trip so cold start stays fast.
- * - Always appends `?t=${Date.now()}` + `Cache-Control: no-cache, no-store` + `Pragma: no-cache` + `cache: 'no-store'`
- *   and never sends `If-None-Match`, completely bypassing Supabase/CDN/proxy caching.
- * - Uses SHA-256 comparison on the freshly downloaded bytes so unchanged snapshots skip redundant DB reopens.
+ * - Uses SHA-256 comparison on freshly downloaded bytes so unchanged snapshots skip redundant DB reopens.
  */
-async function pullDatabaseFromSupabaseInternal(options: {
+async function pullDatabaseFromCloudInternal(options: {
   force?: boolean;
   minIntervalMs?: number;
 }): Promise<SyncPullResult> {
-  if (!isSupabaseConfigured()) {
+  if (!isCloudStorageConfigured()) {
     isCloudRestored = true;
     cloudRestoreStatus = 'skipped';
     cloudRestoreError = null;
@@ -307,6 +374,80 @@ async function pullDatabaseFromSupabaseInternal(options: {
     Date.now() - lastSyncCheckedAt < minInterval
   ) {
     return { updated: false, notModified: true };
+  }
+
+  if (isS3Configured()) {
+    const bucketName = getS3Bucket();
+    try {
+      const res = await s3GetObject(DB_OBJECT_PATH, { timeoutMs: SUPABASE_STARTUP_TIMEOUT_MS });
+      if (res.status === 200 && res.buffer) {
+        if (!isValidSqliteBuffer(res.buffer)) {
+          const msg = `Remote S3 snapshot is not a valid SQLite database (${res.buffer.length} bytes)`;
+          lastBackupError = msg;
+          cloudRestoreStatus = 'failed';
+          cloudRestoreError = msg;
+          isCloudRestored = false;
+          console.error(`[CloudSync] ${msg}`);
+          return { updated: false, error: msg };
+        }
+
+        const shouldReplace = applyDownloadedDatabaseBuffer(res.buffer);
+        const now = Date.now();
+        lastSyncedEtag = res.etag || null;
+        lastSyncedModified = res.lastModified || null;
+        lastSyncCheckedAt = now;
+        lastCloudFreshCheckAt = now;
+        isCloudRestored = true;
+        cloudRestoreStatus = 'restored';
+        cloudRestoreError = null;
+        lastBackupError = null;
+
+        console.log(
+          `[CloudSync] S3 cold-start restore succeeded: bucket=${bucketName}, path=${DB_OBJECT_PATH}, bytes=${res.buffer.length}, replaced=${shouldReplace}`
+        );
+
+        return {
+          updated: shouldReplace,
+          notModified: !shouldReplace,
+        };
+      }
+
+      if (res.notFound) {
+        // Transition fallback: if S3 doesn't have db/apostles.db yet, check Supabase read-only before running migration
+        if (isSupabaseConfigured()) {
+          const fallbackRes = await pullDatabaseFromSupabaseReadOnlyInternal();
+          if (!fallbackRes.notFound && !fallbackRes.error) {
+            return fallbackRes;
+          }
+        }
+        const now = Date.now();
+        lastSyncCheckedAt = now;
+        lastCloudFreshCheckAt = now;
+        isCloudRestored = true;
+        cloudRestoreStatus = 'not_found';
+        cloudRestoreError = null;
+        console.log(
+          `[CloudSync] S3 cold-start restore: remote file not found at ${bucketName}/${DB_OBJECT_PATH}; continuing with local DB.`
+        );
+        return { updated: false, notFound: true };
+      }
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'S3 restore failed';
+      lastBackupError = errMsg;
+      cloudRestoreStatus = 'failed';
+      cloudRestoreError = errMsg;
+      isCloudRestored = false;
+      console.error('[CloudSync] S3 cold-start restore failed:', errMsg);
+      return { updated: false, error: errMsg };
+    }
+  }
+
+  return pullDatabaseFromSupabaseReadOnlyInternal();
+}
+
+async function pullDatabaseFromSupabaseReadOnlyInternal(): Promise<SyncPullResult> {
+  if (!isSupabaseConfigured()) {
+    return { updated: false, notFound: true };
   }
 
   const baseUrl = getSupabaseBaseUrl();
@@ -409,15 +550,14 @@ async function pullDatabaseFromSupabaseInternal(options: {
 
 /**
  * Lightweight multi-container freshness check for warm serverless instances.
- * - Uses conditional GET (`If-None-Match: <lastSyncedEtag>` / `If-Modified-Since`) with `?t=` cache-buster so unchanged remote DB returns HTTP 304 with 0 downloaded bytes.
- * - Defaults `minIntervalMs` to `0` so every request verifies cloud freshness across containers unless throttled explicitly.
- * - Whenever a newer remote snapshot is detected, atomically swaps `/tmp/apostles.db` and runs `ensureSchemaAndMigrations(getDb())`.
+ * - Uses conditional GET (`IfNoneMatch` / `If-None-Match` / `If-Modified-Since`) so unchanged remote DB returns 304 with 0 downloaded bytes.
+ * - Whenever a newer remote snapshot is detected, atomically swaps local DB and runs `ensureSchemaAndMigrations(getDb())`.
  */
 async function syncIfCloudNewerInternal(options: {
   force?: boolean;
   minIntervalMs?: number;
 } = {}): Promise<SyncPullResult> {
-  if (!isSupabaseConfigured()) {
+  if (!isCloudStorageConfigured()) {
     isCloudRestored = true;
     cloudRestoreStatus = 'skipped';
     cloudRestoreError = null;
@@ -425,12 +565,68 @@ async function syncIfCloudNewerInternal(options: {
   }
 
   if (!isCloudRestored) {
-    return pullDatabaseFromSupabaseInternal({ force: true });
+    return pullDatabaseFromCloudInternal({ force: true });
   }
 
   const minInterval = options.minIntervalMs ?? 0;
   if (!options.force && minInterval > 0 && Date.now() - lastCloudFreshCheckAt < minInterval) {
     return { updated: false, notModified: true };
+  }
+
+  if (isS3Configured()) {
+    try {
+      const res = await s3GetObject(DB_OBJECT_PATH, {
+        ifNoneMatch: lastSyncedEtag,
+        timeoutMs: SUPABASE_STARTUP_TIMEOUT_MS,
+      });
+
+      if (res.notModified || res.status === 304) {
+        const now = Date.now();
+        if (res.etag) lastSyncedEtag = res.etag;
+        lastCloudFreshCheckAt = now;
+        lastSyncCheckedAt = now;
+        return { updated: false, notModified: true };
+      }
+
+      if (res.notFound) {
+        const now = Date.now();
+        lastCloudFreshCheckAt = now;
+        lastSyncCheckedAt = now;
+        return { updated: false, notFound: true };
+      }
+
+      if (res.status === 200 && res.buffer) {
+        if (res.etag && lastSyncedEtag && res.etag === lastSyncedEtag) {
+          const now = Date.now();
+          lastCloudFreshCheckAt = now;
+          lastSyncCheckedAt = now;
+          return { updated: false, notModified: true };
+        }
+        if (!isValidSqliteBuffer(res.buffer)) {
+          const msg = `Remote S3 snapshot is not a valid SQLite database (${res.buffer.length} bytes)`;
+          lastBackupError = msg;
+          console.error(`[CloudSync] ${msg}`);
+          return { updated: false, error: msg };
+        }
+        const shouldReplace = applyDownloadedDatabaseBuffer(res.buffer);
+        const now = Date.now();
+        lastSyncedEtag = res.etag || null;
+        lastSyncedModified = res.lastModified || null;
+        lastCloudFreshCheckAt = now;
+        lastSyncCheckedAt = now;
+        cloudRestoreStatus = 'restored';
+        cloudRestoreError = null;
+        lastBackupError = null;
+        return {
+          updated: shouldReplace,
+          notModified: !shouldReplace,
+        };
+      }
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'S3 freshness check failed';
+      lastBackupError = errMsg;
+      return { updated: false, error: errMsg };
+    }
   }
 
   const baseUrl = getSupabaseBaseUrl();
@@ -528,7 +724,7 @@ export async function syncIfCloudNewer(options: {
   force?: boolean;
   minIntervalMs?: number;
 } = {}): Promise<SyncPullResult> {
-  if (!isSupabaseConfigured()) {
+  if (!isCloudStorageConfigured()) {
     isCloudRestored = true;
     cloudRestoreStatus = 'skipped';
     cloudRestoreError = null;
@@ -538,31 +734,28 @@ export async function syncIfCloudNewer(options: {
 }
 
 /**
- * Downloads the latest SQLite snapshot directly from Supabase Storage (cache-busted with `?t=Date.now()`)
- * and hot-swaps `/tmp/apostles.db` whenever the SHA-256 hash differs from our local state.
- * Strictly read-only: NEVER uploads to Supabase.
+ * Downloads the latest SQLite snapshot directly from cloud storage
+ * and hot-swaps local DB whenever the SHA-256 hash differs from our local state.
+ * Strictly read-only: NEVER uploads to cloud storage.
  */
 export async function syncCloudDatabase(options: {
   force?: boolean;
   minIntervalMs?: number;
 } = {}): Promise<SyncPullResult> {
-  if (!isSupabaseConfigured()) {
+  if (!isCloudStorageConfigured()) {
     isCloudRestored = true;
     cloudRestoreStatus = 'skipped';
     cloudRestoreError = null;
     return { updated: false, notModified: true };
   }
-  return enqueueSyncOp(() => pullDatabaseFromSupabaseInternal(options));
+  return enqueueSyncOp(() => pullDatabaseFromCloudInternal(options));
 }
 
 /**
- * Restores the latest SQLite snapshot from Supabase Storage once per container lifetime.
- * - While `isCloudRestored === false`, any incoming request awaits the shared `restorePromise`.
- * - Once restored (`isCloudRestored === true`), subsequent requests return immediately with 0 Supabase calls.
- * - If restore fails due to network/timeout/error, resets `restorePromise = null` so the next request retries.
+ * Restores the latest SQLite snapshot from cloud storage once per container lifetime.
  */
 export async function ensureCloudDatabaseRestored(): Promise<void> {
-  if (!isSupabaseConfigured()) {
+  if (!isCloudStorageConfigured()) {
     cloudRestoreStatus = 'skipped';
     cloudRestoreError = null;
     isCloudRestored = true;
@@ -596,11 +789,11 @@ export async function ensureCloudDatabaseRestored(): Promise<void> {
 
 /**
  * Checkpoints SQLite (DELETE journal mode), serializes the database, and uploads it to
- * Supabase Storage with `x-upsert: true`. MUST ONLY be called after real DB mutations.
+ * Yandex S3 (private) or Supabase Storage fallback. MUST ONLY be called after real DB mutations.
  */
 export async function pushDatabaseBackupNow(): Promise<SyncPushResult> {
-  if (!isSupabaseConfigured()) {
-    return { ok: false, error: 'Supabase Storage is not configured' };
+  if (!isCloudStorageConfigured()) {
+    return { ok: false, error: 'Cloud storage is not configured' };
   }
   return enqueueSyncOp(() => uploadCurrentDatabaseInternal());
 }
@@ -608,9 +801,27 @@ export async function pushDatabaseBackupNow(): Promise<SyncPushResult> {
 export const uploadDatabaseToCloud = pushDatabaseBackupNow;
 
 /**
- * Mirrors an uploaded media file (MP3, WAV, cover image, video) into Supabase Storage
- * so large audio files survive serverless cold starts and redeploys.
+ * Uploads a media file (MP3, OGG, M4A, cover image, avatar, creation) to Yandex Object Storage
+ * (`uploads/...`, public-read, immutable) or falls back to Supabase Storage (`media/...`).
  */
+export async function uploadMediaToCloud(
+  filename: string,
+  buffer: Buffer,
+  mimeType: string
+): Promise<boolean> {
+  if (isS3Configured()) {
+    const s3Key = buildSafeS3MediaKey(filename);
+    try {
+      const effectiveMime = mimeType || guessMediaContentType(filename);
+      return await s3PutPublicMediaObject(s3Key, buffer, effectiveMime);
+    } catch (err) {
+      console.warn('[CloudSync] Yandex S3 media upload error:', err instanceof Error ? err.message : 'unknown error');
+      return false;
+    }
+  }
+  return uploadMediaToSupabase(filename, buffer, mimeType);
+}
+
 export async function uploadMediaToSupabase(
   filename: string,
   buffer: Buffer,
@@ -648,12 +859,38 @@ export async function uploadMediaToSupabase(
 }
 
 /**
- * Generates a short-lived signed upload URL for direct browser-to-Supabase Storage uploads.
- * Bypasses serverless payload limits (e.g., Vercel's 4.5 MB function request cap) for large MP3/WAV files.
+ * Generates a short-lived signed upload URL for direct browser-to-cloud Storage uploads.
+ * Prefers Yandex Object Storage S3 (`uploads/...`, public-read, immutable), falling back to Supabase.
  */
 export async function createSignedMediaUploadUrl(
-  filename: string
-): Promise<{ signedUrl: string; token?: string; objectPath: string } | null> {
+  filename: string,
+  mimeType?: string
+): Promise<{
+  signedUrl: string;
+  token?: string;
+  objectPath: string;
+  provider?: 's3' | 'supabase';
+  headers?: Record<string, string>;
+} | null> {
+  if (isS3Configured()) {
+    const s3Key = buildSafeS3MediaKey(filename);
+    const effectiveMime = mimeType || guessMediaContentType(filename);
+    try {
+      const signed = await s3CreatePresignedMediaPutUrl(s3Key, effectiveMime);
+      if (signed) {
+        return {
+          signedUrl: signed.signedUrl,
+          objectPath: signed.objectPath,
+          provider: 's3',
+          headers: signed.headers,
+        };
+      }
+    } catch (err) {
+      console.warn('[CloudSync] Failed to sign Yandex S3 upload URL:', err instanceof Error ? err.message : 'unknown error');
+      return null;
+    }
+  }
+
   if (!isSupabaseConfigured()) return null;
   const baseUrl = getSupabaseBaseUrl();
   const bucketName = getBucketName();
@@ -690,6 +927,11 @@ export async function createSignedMediaUploadUrl(
       signedUrl: fullSignedUrl,
       token: payload.token,
       objectPath,
+      provider: 'supabase',
+      headers: {
+        'Content-Type': mimeType || 'application/octet-stream',
+        'x-upsert': 'true',
+      },
     };
   } catch (err) {
     console.warn('[CloudSync] Failed to sign upload URL:', err instanceof Error ? err.message : 'unknown error');
@@ -776,27 +1018,74 @@ export async function deleteMediaFromSupabase(filename: string): Promise<boolean
   }
 }
 
+export async function deleteMediaFromCloud(filename: string): Promise<boolean> {
+  let ok = false;
+  if (isS3Configured()) {
+    try {
+      const s3Key = buildSafeS3MediaKey(filename);
+      ok = await s3DeleteObject(s3Key);
+    } catch (err) {
+      console.warn('[CloudSync] Failed to delete media from Yandex S3:', err instanceof Error ? err.message : 'unknown error');
+    }
+  }
+  if (isSupabaseConfigured()) {
+    const sbOk = await deleteMediaFromSupabase(filename);
+    ok = ok || sbOk;
+  }
+  return ok;
+}
+
+export function markDatabaseMigratedToS3State(meta: {
+  bytes: number;
+  sha256: string;
+  etag?: string | null;
+}): void {
+  const now = Date.now();
+  lastBackupAt = now;
+  lastBackupError = null;
+  lastSyncedSha256 = meta.sha256;
+  lastSyncedEtag = meta.etag || null;
+  lastSyncedModified = new Date(now).toUTCString();
+  lastSyncCheckedAt = now;
+  lastCloudFreshCheckAt = now;
+  isCloudRestored = true;
+  cloudRestoreStatus = 'restored';
+  cloudRestoreError = null;
+}
+
 export function getCloudSyncStatus() {
   const isVercel = Boolean(process.env.VERCEL);
+  const s3Cfg = getS3Config();
+  const s3Ready = s3Cfg.configured;
   const supabaseReady = isSupabaseConfigured();
-  const bucketName = getBucketName();
+  const cloudReady = s3Ready || supabaseReady;
+  const bucketName = s3Ready ? s3Cfg.bucket : getBucketName();
+  const storageProvider = s3Ready ? 'yandex-s3' : supabaseReady ? 'supabase' : 'local';
+
   return {
     environment: isVercel ? 'vercel-serverless' : 'node-server',
     database_path: getDbPath(),
+    s3Configured: s3Ready,
+    s3Bucket: s3Ready ? s3Cfg.bucket : null,
+    s3Endpoint: s3Ready ? s3Cfg.endpoint : null,
+    s3PublicBaseUrl: s3Ready ? s3Cfg.publicBaseUrl : null,
     supabaseConfigured: supabaseReady,
+    storage_provider: storageProvider,
     bucketName,
     dbObjectPath: DB_OBJECT_PATH,
     cloudRestoreStatus,
     cloudRestoreError,
     isCloudRestored,
-    cloud_persistence_enabled: supabaseReady,
-    direct_media_upload_enabled: supabaseReady,
-    storage_bucket: supabaseReady ? bucketName : null,
-    storage_mode: supabaseReady
-      ? 'supabase-cloud-synced-sqlite'
-      : isVercel
-        ? 'vercel-tmp-with-bundled-seed'
-        : 'local-persistent-sqlite',
+    cloud_persistence_enabled: cloudReady,
+    direct_media_upload_enabled: cloudReady,
+    storage_bucket: cloudReady ? bucketName : null,
+    storage_mode: s3Ready
+      ? 'yandex-s3-cloud-synced-sqlite'
+      : supabaseReady
+        ? 'supabase-cloud-synced-sqlite'
+        : isVercel
+          ? 'vercel-tmp-with-bundled-seed'
+          : 'local-persistent-sqlite',
     last_backup_at: lastBackupAt ? new Date(lastBackupAt).toISOString() : null,
     last_backup_error: lastBackupError,
     last_synced_sha256: lastSyncedSha256 ? lastSyncedSha256.slice(0, 12) : null,
@@ -806,9 +1095,14 @@ export function getCloudSyncStatus() {
 }
 
 /**
- * Internal helper for unit tests to inject mock fetch/db hooks and reset in-memory sync state.
+ * Internal helper for unit tests to inject mock fetch/S3/db hooks and reset in-memory sync state.
  */
-export function _configureCloudSyncForTests(partial?: Partial<CloudSyncHooks>) {
+export function _configureCloudSyncForTests(
+  partial?: Partial<CloudSyncHooks> & {
+    s3SendImpl?: S3CommandSendOverride | null;
+    s3PresignImpl?: ((key: string, contentType: string) => Promise<string>) | null;
+  }
+) {
   isCloudRestored = false;
   restorePromise = null;
   cloudRestoreStatus = 'skipped';
@@ -827,4 +1121,12 @@ export function _configureCloudSyncForTests(partial?: Partial<CloudSyncHooks>) {
     serializeDb: partial?.serializeDb || serializeDatabase,
     replaceDb: partial?.replaceDb || replaceDatabaseWithBuffer,
   };
+  _configureS3ForTests(
+    partial?.s3SendImpl !== undefined || partial?.s3PresignImpl !== undefined
+      ? {
+          sendImpl: partial?.s3SendImpl ?? null,
+          presignImpl: partial?.s3PresignImpl ?? null,
+        }
+      : undefined
+  );
 }

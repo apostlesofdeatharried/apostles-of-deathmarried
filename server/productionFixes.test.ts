@@ -902,5 +902,184 @@ describe('Production fixes: profile email verification, notifications, fast reve
     assert.equal(hasAnySecret(anonBody.profile.featuredAchievements), false);
     assert.equal((anonBody.profile.featured_achievements || []).includes('secret_first_code'), false);
   });
+
+  it('10. Yandex S3 integration: /uploads/* 302 redirect and admin-only Supabase->S3 migration skips duplicates and reports stats', async () => {
+    const cloudSyncMod = await import('./cloudSync.js');
+    const envBackup = {
+      S3_ENDPOINT: process.env.S3_ENDPOINT,
+      S3_REGION: process.env.S3_REGION,
+      S3_BUCKET: process.env.S3_BUCKET,
+      S3_ACCESS_KEY_ID: process.env.S3_ACCESS_KEY_ID,
+      S3_SECRET_ACCESS_KEY: process.env.S3_SECRET_ACCESS_KEY,
+      S3_PUBLIC_BASE_URL: process.env.S3_PUBLIC_BASE_URL,
+      SUPABASE_URL: process.env.SUPABASE_URL,
+      SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY,
+      SUPABASE_STORAGE_BUCKET: process.env.SUPABASE_STORAGE_BUCKET,
+    };
+
+    try {
+      // Seed a blob & reference in SQLite plus mock Supabase storage objects
+      dbMod.db.prepare(`
+        INSERT OR REPLACE INTO uploaded_blobs (filename, mime_type, byte_size, data)
+        VALUES ('local_blob_cover.webp', 'image/webp', 12, ?)
+      `).run(Buffer.from('webp-blob-ok'));
+
+      process.env.S3_ENDPOINT = 'https://storage.yandexcloud.net';
+      process.env.S3_REGION = 'ru-central1';
+      process.env.S3_BUCKET = 'apostles-prod-s3';
+      process.env.S3_ACCESS_KEY_ID = 's3_key';
+      process.env.S3_SECRET_ACCESS_KEY = 's3_secret';
+      process.env.S3_PUBLIC_BASE_URL = 'https://storage.yandexcloud.net/apostles-prod-s3';
+      process.env.SUPABASE_URL = 'https://mock-sb.supabase.co';
+      process.env.SUPABASE_SERVICE_ROLE_KEY = 'sb_secret';
+      process.env.SUPABASE_STORAGE_BUCKET = 'apostles-archive-persistence';
+
+      const s3Store = new Map<string, { body: Buffer; acl?: string; cacheControl?: string; contentType?: string }>();
+      // Pre-populate one file in S3 so migration verifies duplicate skipping
+      s3Store.set('uploads/already_on_s3.mp3', {
+        body: Buffer.from('existing-mp3'),
+        acl: 'public-read',
+        cacheControl: 'public, max-age=31536000, immutable',
+        contentType: 'audio/mpeg',
+      });
+
+      const originalFetch = globalThis.fetch;
+      const mockCloudFetch: typeof fetch = async (input, init) => {
+        const url = String(input);
+        const method = (init?.method || 'GET').toUpperCase();
+        if (url.includes('/storage/v1/object/list/')) {
+          const bodyJson = JSON.parse(String(init?.body || '{}'));
+          if (bodyJson.prefix === 'media') {
+            return new Response(
+              JSON.stringify([
+                { name: 'sb_track.mp3', id: 'obj-1', metadata: { mimetype: 'audio/mpeg' } },
+                { name: 'already_on_s3.mp3', id: 'obj-2', metadata: { mimetype: 'audio/mpeg' } },
+              ]),
+              { status: 200 }
+            );
+          }
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        if (url.includes('/storage/v1/object/') && method === 'GET') {
+          if (url.includes('db/apostles.db')) {
+            return new Response(null, { status: 404 });
+          }
+          if (url.includes('media/sb_track.mp3')) {
+            return new Response(Buffer.from('ID3-mock-mp3-data'), {
+              status: 200,
+              headers: { 'content-type': 'audio/mpeg' },
+            });
+          }
+          return new Response(null, { status: 404 });
+        }
+        return originalFetch(input, init);
+      };
+
+      cloudSyncMod._configureCloudSyncForTests({
+        fetchImpl: mockCloudFetch,
+        s3SendImpl: async (cmd: any) => {
+          const name = cmd?.constructor?.name || '';
+          const input = cmd?.input || {};
+          if (name === 'HeadObjectCommand') {
+            const item = s3Store.get(input.Key);
+            if (!item) {
+              const err: any = new Error('NotFound');
+              err.name = 'NotFound';
+              err.$metadata = { httpStatusCode: 404 };
+              throw err;
+            }
+            return { $metadata: { httpStatusCode: 200 }, ContentLength: item.body.length };
+          }
+          if (name === 'GetObjectCommand') {
+            const item = s3Store.get(input.Key);
+            if (!item) {
+              const err: any = new Error('NoSuchKey');
+              err.name = 'NoSuchKey';
+              err.$metadata = { httpStatusCode: 404 };
+              throw err;
+            }
+            return {
+              $metadata: { httpStatusCode: 200 },
+              ETag: '"etag-live"',
+              Body: { transformToByteArray: async () => new Uint8Array(item.body) },
+            };
+          }
+          if (name === 'PutObjectCommand') {
+            s3Store.set(input.Key, {
+              body: Buffer.from(input.Body),
+              acl: input.ACL,
+              cacheControl: input.CacheControl,
+              contentType: input.ContentType,
+            });
+            return { $metadata: { httpStatusCode: 200 }, ETag: `"etag-${s3Store.size}"` };
+          }
+          if (name === 'ListObjectsV2Command') {
+            const prefix = String(input.Prefix || '');
+            const contents = Array.from(s3Store.keys())
+              .filter((k) => k.startsWith(prefix))
+              .map((Key) => ({ Key }));
+            return { $metadata: { httpStatusCode: 200 }, Contents: contents, IsTruncated: false };
+          }
+          throw new Error(`Unexpected S3 command: ${name}`);
+        },
+      });
+
+      // 1. /uploads/* responds with 302 redirect directly to S3_PUBLIC_BASE_URL/uploads/...
+      const redirectRes = await fetch(`${baseUrl}/uploads/sb_track.mp3`, {
+        redirect: 'manual',
+      });
+      assert.equal(redirectRes.status, 302);
+      assert.equal(
+        redirectRes.headers.get('location'),
+        'https://storage.yandexcloud.net/apostles-prod-s3/uploads/sb_track.mp3'
+      );
+
+      // 2. Non-admin user cannot call migration endpoint (403)
+      const forbiddenRes = await fetch(`${baseUrl}/api/admin/migrate-supabase-to-s3`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${userAToken}` },
+      });
+      assert.equal(forbiddenRes.status, 403);
+
+      // 3. Admin triggers one-time Supabase -> Yandex S3 migration
+      const migRes = await fetch(`${baseUrl}/api/admin/migrate-supabase-to-s3`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      assert.equal(migRes.status, 200);
+      const report = (await migRes.json()) as any;
+      assert.equal(report.db_migrated, true);
+      assert.ok(report.db_bytes > 1000);
+      assert.ok(report.migrated >= 2, 'Should migrate Supabase track + local SQLite blob');
+      assert.ok(report.skipped >= 1, 'Should skip already_on_s3.mp3');
+
+      const dbObj = s3Store.get('db/apostles.db');
+      assert.ok(dbObj, 'db/apostles.db must exist in S3');
+      assert.equal(dbObj.acl, 'private', 'db/apostles.db must be uploaded with ACL private');
+
+      const sbTrackObj = s3Store.get('uploads/sb_track.mp3');
+      assert.ok(sbTrackObj);
+      assert.equal(sbTrackObj.acl, 'public-read');
+      assert.equal(sbTrackObj.contentType, 'audio/mpeg');
+      assert.equal(sbTrackObj.cacheControl, 'public, max-age=31536000, immutable');
+
+      // 4. Re-running migration skips already-transferred files (0 new uploads)
+      const migRes2 = await fetch(`${baseUrl}/api/admin/migrate-supabase-to-s3`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      assert.equal(migRes2.status, 200);
+      const report2 = (await migRes2.json()) as any;
+      assert.equal(report2.migrated, 0);
+      assert.equal(report2.skipped, report2.total_found);
+    } finally {
+      cloudSyncMod._configureCloudSyncForTests();
+      for (const [k, v] of Object.entries(envBackup)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
 });
+
 

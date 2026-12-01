@@ -492,3 +492,140 @@ test('syncIfCloudNewer tracks ETag, returns 304 without replacing DB, throttles 
     else process.env.SUPABASE_SERVICE_ROLE_KEY = prevKey;
   }
 });
+
+test('Yandex Object Storage (S3) CloudSync uses ACL private for db/apostles.db, 304 ETag check, and ACL public-read immutable for uploads/...', async () => {
+  const { uploadMediaToCloud } = await import('./cloudSync.js');
+  const { buildS3PublicMediaUrl } = await import('./s3Storage.js');
+
+  const envBackup = {
+    S3_ENDPOINT: process.env.S3_ENDPOINT,
+    S3_REGION: process.env.S3_REGION,
+    S3_BUCKET: process.env.S3_BUCKET,
+    S3_ACCESS_KEY_ID: process.env.S3_ACCESS_KEY_ID,
+    S3_SECRET_ACCESS_KEY: process.env.S3_SECRET_ACCESS_KEY,
+    S3_PUBLIC_BASE_URL: process.env.S3_PUBLIC_BASE_URL,
+  };
+
+  process.env.S3_ENDPOINT = 'https://storage.yandexcloud.net';
+  process.env.S3_REGION = 'ru-central1';
+  process.env.S3_BUCKET = 'apostles-yandex-bucket';
+  process.env.S3_ACCESS_KEY_ID = 'yc_test_access_key';
+  process.env.S3_SECRET_ACCESS_KEY = 'yc_test_secret_key';
+  process.env.S3_PUBLIC_BASE_URL = 'https://storage.yandexcloud.net/apostles-yandex-bucket';
+
+  try {
+    let localBuf = makeFakeSqliteBuffer('s3-local-v1');
+    const s3Objects = new Map<string, { body: Buffer; etag: string; acl?: string; cacheControl?: string; contentType?: string }>();
+    s3Objects.set('db/apostles.db', {
+      body: makeFakeSqliteBuffer('s3-remote-v1'),
+      etag: '"s3-etag-1"',
+      acl: 'private',
+    });
+
+    let replaceCalls = 0;
+    let getCalls = 0;
+    const putInputs: any[] = [];
+
+    _configureCloudSyncForTests({
+      serializeDb: () => localBuf,
+      replaceDb: (buf) => {
+        replaceCalls += 1;
+        localBuf = Buffer.from(buf);
+      },
+      s3PresignImpl: async (key) => `https://storage.yandexcloud.net/apostles-yandex-bucket/${key}?X-Amz-Signature=mock`,
+      s3SendImpl: async (cmd: any) => {
+        const name = cmd?.constructor?.name || '';
+        const input = cmd?.input || {};
+        if (name === 'GetObjectCommand') {
+          getCalls += 1;
+          const item = s3Objects.get(input.Key);
+          if (!item) {
+            const err: any = new Error('NoSuchKey');
+            err.name = 'NoSuchKey';
+            err.$metadata = { httpStatusCode: 404 };
+            throw err;
+          }
+          if (input.IfNoneMatch && input.IfNoneMatch === item.etag) {
+            const err: any = new Error('NotModified');
+            err.name = '304';
+            err.$metadata = { httpStatusCode: 304 };
+            throw err;
+          }
+          return {
+            $metadata: { httpStatusCode: 200 },
+            ETag: item.etag,
+            LastModified: new Date('2026-12-01T00:00:00Z'),
+            Body: {
+              transformToByteArray: async () => new Uint8Array(item.body),
+            },
+          };
+        }
+        if (name === 'PutObjectCommand') {
+          putInputs.push(input);
+          const etag = `"s3-etag-${putInputs.length + 1}"`;
+          s3Objects.set(input.Key, {
+            body: Buffer.from(input.Body),
+            etag,
+            acl: input.ACL,
+            cacheControl: input.CacheControl,
+            contentType: input.ContentType,
+          });
+          return { $metadata: { httpStatusCode: 200 }, ETag: etag };
+        }
+        throw new Error(`Unexpected S3 command: ${name}`);
+      },
+    });
+
+    // 1. Cold-start restore pulls db/apostles.db from S3
+    await ensureCloudDatabaseRestored();
+    assert.equal(replaceCalls, 1);
+    assert.ok(localBuf.toString('utf8').includes('s3-remote-v1'));
+    const status = getCloudSyncStatus();
+    assert.equal(status.s3Configured, true);
+    assert.equal(status.storage_provider, 'yandex-s3');
+    assert.equal(status.storage_mode, 'yandex-s3-cloud-synced-sqlite');
+
+    // 2. Warm ETag 304 check skips downloading/replacing
+    const notMod = await syncIfCloudNewer({ force: true });
+    assert.equal(notMod.notModified, true);
+    assert.equal(replaceCalls, 1);
+    assert.equal(getCalls, 2);
+
+    // 3. Pushing DB writes db/apostles.db with ACL: 'private'
+    localBuf = makeFakeSqliteBuffer('s3-local-v2-mutated');
+    const pushRes = await pushDatabaseBackupNow();
+    assert.equal(pushRes.ok, true);
+    const dbPut = putInputs.find((i) => i.Key === 'db/apostles.db');
+    assert.ok(dbPut);
+    assert.equal(dbPut.ACL, 'private');
+    assert.equal(dbPut.CacheControl, 'no-cache, no-store, max-age=0');
+
+    // 4. Media upload writes to uploads/<filename> with ACL: 'public-read' & immutable CacheControl
+    const mediaOk = await uploadMediaToCloud('cover_01.webp', Buffer.from('webp-bytes'), 'image/webp');
+    assert.equal(mediaOk, true);
+    const mediaPut = putInputs.find((i) => i.Key === 'uploads/cover_01.webp');
+    assert.ok(mediaPut);
+    assert.equal(mediaPut.ACL, 'public-read');
+    assert.equal(mediaPut.ContentType, 'image/webp');
+    assert.equal(mediaPut.CacheControl, 'public, max-age=31536000, immutable');
+
+    // 5. Presigned upload URL targets uploads/<ascii> with public-read + immutable headers
+    const signed = await createSignedMediaUploadUrl('новый трек.mp3', 'audio/mpeg');
+    assert.ok(signed);
+    assert.equal(signed.provider, 's3');
+    assert.equal(signed.objectPath, 'uploads/novyy_trek.mp3');
+    assert.equal(signed.headers?.['x-amz-acl'], 'public-read');
+    assert.equal(signed.headers?.['Cache-Control'], 'public, max-age=31536000, immutable');
+    assert.equal(
+      buildS3PublicMediaUrl('/uploads/cover_01.webp'),
+      'https://storage.yandexcloud.net/apostles-yandex-bucket/uploads/cover_01.webp'
+    );
+  } finally {
+    _configureCloudSyncForTests();
+    for (const [k, v] of Object.entries(envBackup)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+

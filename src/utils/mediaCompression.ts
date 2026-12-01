@@ -239,7 +239,9 @@ export async function prepareAndUploadMedia(
     });
     const signData = (await signRes.json().catch(() => ({}))) as {
       direct?: boolean;
+      provider?: 's3' | 'supabase';
       signedUrl?: string;
+      headers?: Record<string, string>;
       storedFilename?: string;
       error?: string;
     };
@@ -251,12 +253,19 @@ export async function prepareAndUploadMedia(
     }
 
     if (signData.direct && signData.signedUrl && signData.storedFilename) {
+      const uploadHeaders: Record<string, string> = signData.headers
+        ? { ...signData.headers }
+        : {
+            'Content-Type': mimeType,
+            ...(signData.provider !== 's3' ? { 'x-upsert': 'true' } : {}),
+          };
+      if (!uploadHeaders['Content-Type']) {
+        uploadHeaders['Content-Type'] = mimeType;
+      }
+
       const putRes = await fetch(signData.signedUrl, {
         method: 'PUT',
-        headers: {
-          'Content-Type': mimeType,
-          'x-upsert': 'true',
-        },
+        headers: uploadHeaders,
         body: fileToUpload,
       });
       if (!putRes.ok) {
@@ -285,8 +294,8 @@ export async function prepareAndUploadMedia(
         throw new Error(
           completeData.error ||
             (lang === 'ru'
-              ? `Файл загружен в Supabase, но не удалось зарегистрировать запись (HTTP ${completeRes.status}).`
-              : `Uploaded to Supabase, but failed to register metadata (HTTP ${completeRes.status}).`)
+              ? `Файл загружен в облако, но не удалось зарегистрировать запись (HTTP ${completeRes.status}).`
+              : `Uploaded to cloud storage, but failed to register metadata (HTTP ${completeRes.status}).`)
         );
       }
       return {

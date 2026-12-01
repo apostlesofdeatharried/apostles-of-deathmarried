@@ -22,11 +22,18 @@ import {
   pushDatabaseBackupNow,
   getCloudSyncStatus,
   isSupabaseConfigured,
-  uploadMediaToSupabase,
+  isCloudStorageConfigured,
+  isS3Configured,
+  uploadMediaToCloud,
   createSignedMediaUploadUrl,
   fetchMediaFromSupabase,
-  deleteMediaFromSupabase,
+  deleteMediaFromCloud,
 } from './server/cloudSync.js';
+import {
+  buildS3PublicMediaUrl,
+  normalizeUploadSubpath,
+} from './server/s3Storage.js';
+import { runSupabaseToS3Migration } from './server/s3Migration.js';
 import {
   signSessionToken,
   verifySessionToken,
@@ -181,15 +188,15 @@ async function flushCloudBackupAndRespond(
   statusCode = 200
 ): Promise<void> {
   res.locals.cloudBackupDone = true;
-  if (isSupabaseConfigured()) {
+  if (isCloudStorageConfigured()) {
     try {
       const syncResult = await pushDatabaseBackupNow();
       if (!syncResult.ok) {
         const errDetail =
           syncResult.error || getCloudSyncStatus().last_backup_error || 'unknown cloud backup error';
-        console.error('[CloudSync] Failed to persist admin mutation to Supabase:', errDetail);
+        console.error('[CloudSync] Failed to persist mutation to cloud storage:', errDetail);
         res.status(500).json({
-          error: `Ошибка сохранения базы данных в Supabase Storage: ${errDetail}`,
+          error: `Ошибка сохранения базы данных в облачное хранилище: ${errDetail}`,
           last_backup_error: errDetail,
           cloud_sync_error: errDetail,
         });
@@ -198,9 +205,9 @@ async function flushCloudBackupAndRespond(
     } catch (err: any) {
       const errDetail =
         err?.message || getCloudSyncStatus().last_backup_error || 'unexpected cloud backup error';
-      console.error('[CloudSync] Admin mutation backup threw:', errDetail);
+      console.error('[CloudSync] Mutation backup threw:', errDetail);
       res.status(500).json({
-        error: `Ошибка сохранения базы данных в Supabase Storage: ${errDetail}`,
+        error: `Ошибка сохранения базы данных в облачное хранилище: ${errDetail}`,
         last_backup_error: errDetail,
         cloud_sync_error: errDetail,
       });
@@ -211,11 +218,12 @@ async function flushCloudBackupAndRespond(
 }
 
 // Cold-start restore + ETag-based warm-container sync + write-through backup on mutations.
-// CRITICAL: DB backup upload to Supabase Storage ONLY runs after successful mutating requests (POST/PUT/PATCH/DELETE).
-// Reads check ETag freshness at most once every 2.5s (HTTP 304 = 0 bytes), while writes force a fresh ETag check first.
+// CRITICAL: DB backup upload to cloud storage (Yandex S3 or Supabase fallback) ONLY runs after successful mutating requests (POST/PUT/PATCH/DELETE).
 app.use(async (req: Request, res: Response, next: NextFunction) => {
-  if (req.path.startsWith('/api') || req.path.startsWith('/uploads')) {
-    if (isSupabaseConfigured()) {
+  const isUploadsRequest = req.path.startsWith('/uploads');
+  const needsDbSync = req.path.startsWith('/api') || (isUploadsRequest && !isS3Configured());
+  if (needsDbSync) {
+    if (isCloudStorageConfigured()) {
       await ensureCloudDatabaseRestored();
 
       const isApiRoute = req.path.startsWith('/api') && req.path !== '/api/health';
@@ -245,7 +253,7 @@ app.use(async (req: Request, res: Response, next: NextFunction) => {
       }
 
       if (isMutation) {
-        // Flush checkpointed SQLite snapshot to Supabase Storage BEFORE sending the HTTP 2xx response.
+        // Flush checkpointed SQLite snapshot to cloud storage BEFORE sending the HTTP 2xx response.
         // If cloud upload fails, return HTTP 500 with the exact error instead of a false 200 OK.
         const originalJson = res.json.bind(res);
         let cloudSyncHandled = false;
@@ -260,10 +268,10 @@ app.use(async (req: Request, res: Response, next: NextFunction) => {
                 if (!syncResult.ok) {
                   const errDetail =
                     syncResult.error || getCloudSyncStatus().last_backup_error || 'unknown error';
-                  console.error('[CloudSync] Failed to persist mutation to Supabase:', errDetail);
+                  console.error('[CloudSync] Failed to persist mutation to cloud storage:', errDetail);
                   res.status(500);
                   return originalJson({
-                    error: `Ошибка сохранения базы данных в Supabase Storage: ${errDetail}`,
+                    error: `Ошибка сохранения базы данных в облачное хранилище: ${errDetail}`,
                     last_backup_error: errDetail,
                     cloud_sync_error: errDetail,
                   });
@@ -276,7 +284,7 @@ app.use(async (req: Request, res: Response, next: NextFunction) => {
                 console.error('[CloudSync] Mutation backup threw:', msg);
                 res.status(500);
                 return originalJson({
-                  error: `Ошибка сохранения базы данных в Supabase Storage: ${msg}`,
+                  error: `Ошибка сохранения базы данных в облачное хранилище: ${msg}`,
                   last_backup_error: msg,
                   cloud_sync_error: msg,
                 });
@@ -365,7 +373,7 @@ function localAudioExists(
     const diskPath = path.join(uploadDir, filename);
     const publicPath = path.resolve(process.cwd(), 'public', 'uploads', filename);
     if (fs.existsSync(diskPath) || fs.existsSync(publicPath)) return true;
-    if (isSupabaseConfigured()) return true;
+    if (isCloudStorageConfigured()) return true;
     if (cachedDbLookup) {
       return cachedDbLookup.blobs.has(filename) || cachedDbLookup.audioPaths.has(trimmed);
     }
@@ -1264,9 +1272,29 @@ app.post('/api/admin/delete-file', requireAdmin, async (req: AuthRequest, res: R
     db.prepare('DELETE FROM audio_files WHERE storage_path = ?').run(url);
     db.prepare('DELETE FROM archive_images WHERE storage_path = ?').run(url);
     db.prepare('DELETE FROM uploaded_blobs WHERE filename = ?').run(filename);
-    await deleteMediaFromSupabase(filename);
+    await deleteMediaFromCloud(filename);
   }
   res.json({ ok: true });
+});
+
+// Admin-only one-time migration: Supabase Storage + apostles.db -> Yandex Object Storage (S3)
+app.post('/api/admin/migrate-supabase-to-s3', requireAdmin, async (_req: AuthRequest, res: Response) => {
+  if (!isS3Configured()) {
+    res.status(400).json({
+      error: 'Yandex Object Storage (S3) не настроен. Укажите S3_BUCKET, S3_ACCESS_KEY_ID и S3_SECRET_ACCESS_KEY.',
+    });
+    return;
+  }
+  try {
+    const report = await runSupabaseToS3Migration({ uploadDir });
+    res.locals.cloudBackupDone = true;
+    res.json(report);
+  } catch (err: any) {
+    console.error('[S3Migration] Migration failed:', err);
+    res.status(500).json({
+      error: err?.message || 'Ошибка при переносе базы и файлов в Yandex Object Storage.',
+    });
+  }
 });
 
 app.post('/api/auth/logout', (req: Request, res: Response) => {
@@ -2640,7 +2668,7 @@ function getPlayableGameTrackPool(): {
   `).all() as any[];
 
   let cachedDbLookup: { blobs: Set<string>; audioPaths: Set<string> } | undefined;
-  if (!isSupabaseConfigured()) {
+  if (!isCloudStorageConfigured()) {
     try {
       const blobs = new Set(
         (db.prepare('SELECT filename FROM uploaded_blobs').all() as Array<{ filename?: string }>).map(
@@ -3086,7 +3114,7 @@ function setNoStoreHeaders(res: Response): void {
 }
 
 async function syncLatestCloudDbBeforeGame(res: Response, isMutation = false): Promise<boolean> {
-  if (!isSupabaseConfigured()) return true;
+  if (!isCloudStorageConfigured()) return true;
   if (res.locals?.cloudSyncPreChecked && (!isMutation || MUTATING_HTTP_METHODS.has(res.req?.method || ''))) {
     return true;
   }
@@ -9240,13 +9268,13 @@ app.post('/api/upload/signed-url', uploadRateLimit, requireAuth, async (req: Aut
     return;
   }
 
-  if (!isSupabaseConfigured()) {
-    res.json({ direct: false, reason: 'supabase-not-configured' });
+  if (!isCloudStorageConfigured()) {
+    res.json({ direct: false, reason: 'cloud-storage-not-configured' });
     return;
   }
 
   const storedFilename = buildSafeUploadFilename(filename, safeMime);
-  const signed = await createSignedMediaUploadUrl(storedFilename);
+  const signed = await createSignedMediaUploadUrl(storedFilename, safeMime);
   if (!signed) {
     res.json({ direct: false, reason: 'signed-url-unavailable' });
     return;
@@ -9254,7 +9282,9 @@ app.post('/api/upload/signed-url', uploadRateLimit, requireAuth, async (req: Aut
 
   res.json({
     direct: true,
+    provider: signed.provider || (isS3Configured() ? 's3' : 'supabase'),
     signedUrl: signed.signedUrl,
+    headers: signed.headers,
     storedFilename,
     url: `/uploads/${storedFilename}`,
     kind: policy.kind,
@@ -9289,7 +9319,7 @@ app.post('/api/upload/complete', uploadRateLimit, requireAuth, (req: AuthRequest
     is_audio: policy.kind === 'audio',
     is_image: policy.kind === 'image',
     is_video: policy.kind === 'video',
-    storage_backend: 'supabase-storage',
+    storage_backend: isS3Configured() ? 'yandex-s3' : 'supabase-storage',
   });
 });
 
@@ -9335,17 +9365,17 @@ app.post('/api/upload', uploadRateLimit, requireAuth, (req: AuthRequest, res: Re
     }
 
     let uploadedToCloud = false;
-    if (fileBuffer && isSupabaseConfigured()) {
-      uploadedToCloud = await uploadMediaToSupabase(
+    if (fileBuffer && isCloudStorageConfigured()) {
+      uploadedToCloud = await uploadMediaToCloud(
         req.file.filename,
         fileBuffer,
         req.file.mimetype || 'application/octet-stream'
       );
     }
 
-    // Persist uploaded file binary in SQLite uploaded_blobs (up to 25MB) as fallback
+    // Persist uploaded file binary in SQLite uploaded_blobs (up to 25MB) as fallback when S3 is not configured
     try {
-      if (fileBuffer && req.file.size <= 25 * 1024 * 1024) {
+      if (!isS3Configured() && fileBuffer && req.file.size <= 25 * 1024 * 1024) {
         db.prepare(`
           INSERT INTO uploaded_blobs (filename, mime_type, byte_size, data)
           VALUES (?, ?, ?, ?)
@@ -9377,14 +9407,41 @@ app.post('/api/upload', uploadRateLimit, requireAuth, (req: AuthRequest, res: Re
       is_audio: isAudio,
       is_image: isImage,
       is_video: isVideo,
-      storage_backend: uploadedToCloud ? 'supabase-storage+local' : 'local+sqlite',
+      storage_backend: uploadedToCloud
+        ? isS3Configured()
+          ? 'yandex-s3+local'
+          : 'supabase-storage+local'
+        : 'local+sqlite',
     });
   });
 });
 
-// Serve uploaded files from disk first, falling back to SQLite uploaded_blobs, then Supabase Storage (with HTTP Range streaming & CDN immutable caching)
-app.get('/uploads/:filename', async (req: Request, res: Response, next: NextFunction) => {
-  const filename = path.basename(req.params.filename || '');
+// Serve /uploads/* via 302 direct redirect to Yandex Object Storage when S3 is configured,
+// otherwise fall back to local disk / SQLite uploaded_blobs / Supabase Storage (with HTTP Range streaming)
+app.get('/uploads/*', async (req: Request, res: Response, next: NextFunction) => {
+  const rawSubpath = String(req.params[0] || '');
+  let decodedSubpath = rawSubpath;
+  try {
+    decodedSubpath = decodeURIComponent(rawSubpath);
+  } catch {
+    res.status(400).end();
+    return;
+  }
+
+  const normalizedSubpath = normalizeUploadSubpath(decodedSubpath);
+  if (!normalizedSubpath) {
+    res.status(400).end();
+    return;
+  }
+
+  if (isS3Configured()) {
+    const redirectUrl = buildS3PublicMediaUrl(normalizedSubpath);
+    res.setHeader('Cache-Control', 'no-cache');
+    res.redirect(302, redirectUrl);
+    return;
+  }
+
+  const filename = path.basename(normalizedSubpath);
   if (!filename || filename.includes('..')) {
     res.status(400).end();
     return;
@@ -9669,7 +9726,7 @@ app.get('/sitemap.xml', (_req: Request, res: Response) => {
 // ----------------------------------------------------------------------------
 
 async function startServer() {
-  if (isSupabaseConfigured()) {
+  if (isCloudStorageConfigured()) {
     await ensureCloudDatabaseRestored();
   }
 
