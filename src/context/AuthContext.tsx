@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
 import { UserProfile } from '../types/index.js';
-import { safeJson } from '../utils/logic.js';
+import { fetchWithTimeout, safeJson } from '../utils/logic.js';
 
 const TOKEN_KEY = 'apostle_auth_token';
 
@@ -22,13 +22,22 @@ export const setStoredToken = (token: string): void => {
   } catch {}
 };
 
-export const authFetch = async (url: string, options: RequestInit = {}): Promise<Response> => {
+export const authFetch = async (
+  url: string,
+  options: RequestInit & { timeoutMs?: number } = {}
+): Promise<Response> => {
   const token = getStoredToken();
   const headers = new Headers(options.headers || {});
   if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${token}`);
   }
-  return fetch(url, { credentials: 'include', cache: 'no-store', ...options, headers });
+  const defaultTimeout =
+    typeof FormData !== 'undefined' && options.body instanceof FormData ? 60000 : 15000;
+  return fetchWithTimeout(
+    url,
+    { credentials: 'include', cache: 'no-store', ...options, headers },
+    defaultTimeout
+  );
 };
 
 export interface RegisterPayload {
@@ -126,7 +135,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const login = useCallback(async (loginInput: string, password: string) => {
     try {
-      const res = await fetch('/api/auth/login', {
+      const res = await fetchWithTimeout('/api/auth/login', {
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
@@ -146,7 +155,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const register = useCallback(async (payload: RegisterPayload) => {
     try {
-      const res = await fetch('/api/auth/register', {
+      const res = await fetchWithTimeout('/api/auth/register', {
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },

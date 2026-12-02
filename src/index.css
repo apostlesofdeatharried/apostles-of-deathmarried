@@ -29,7 +29,13 @@
     background-color: var(--color-bg-base);
     color: var(--color-bone);
     font-family: 'Manrope', system-ui, -apple-system, sans-serif;
-    overflow-x: hidden;
+    overflow-x: clip;
+  }
+
+  @media (min-width: 1920px) {
+    html {
+      font-size: clamp(16px, 0.85vw, 22px);
+    }
   }
 
   /* 1. Headings, Master brand title, release names, card titles, thread titles: Cormorant Garamond */
@@ -156,10 +162,11 @@
   hyphens: auto;
 }
 
-/* Accessible keyboard focus indicator */
+/* Accessible keyboard & Smart TV D-pad focus indicator */
 :focus-visible {
-  outline: 1px solid rgba(240, 237, 230, 0.55);
+  outline: 2px solid rgba(240, 237, 230, 0.72);
   outline-offset: 2px;
+  border-radius: 4px;
 }
 
 /* ========================================================================== */
@@ -348,11 +355,286 @@
   animation: aod-frame-pulse-kf 3.2s ease-in-out infinite;
 }
 
+/* ========================================================================== */
+/* STAGE 2: GOTHIC TEXTURES, SELECTIVE LIQUID GLASS & FAST GPU MOTION         */
+/* ========================================================================== */
+
+/* Ultra-lightweight SVG film-grain texture (fixed overlay, zero layout cost) */
+.aod-film-grain {
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 180 180' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.88' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.55'/%3E%3C/svg%3E");
+  background-repeat: repeat;
+  background-size: 180px 180px;
+}
+
+/* Selective dark smoked liquid glass (Navbar, Player, Modals, Key Heroes ONLY) */
+.aod-liquid-glass-bar {
+  background: linear-gradient(
+    180deg,
+    rgba(13, 12, 16, 0.84) 0%,
+    rgba(8, 8, 11, 0.78) 100%
+  );
+  -webkit-backdrop-filter: blur(16px) saturate(135%);
+  backdrop-filter: blur(16px) saturate(135%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    inset 0 -1px 0 rgba(130, 28, 44, 0.16),
+    0 10px 32px rgba(0, 0, 0, 0.52);
+}
+
+.aod-liquid-glass-player {
+  background: linear-gradient(
+    180deg,
+    rgba(16, 13, 18, 0.88) 0%,
+    rgba(8, 8, 11, 0.92) 100%
+  );
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  backdrop-filter: blur(18px) saturate(140%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.11),
+    inset 0 2px 14px rgba(130, 28, 44, 0.08),
+    0 -12px 38px rgba(0, 0, 0, 0.72);
+}
+
+.aod-liquid-glass-player-playing {
+  box-shadow:
+    inset 0 1px 0 rgba(242, 238, 233, 0.14),
+    inset 0 2px 22px rgba(145, 32, 52, 0.18),
+    0 -12px 42px rgba(68, 12, 24, 0.32),
+    0 -6px 24px rgba(0, 0, 0, 0.78);
+}
+
+.aod-liquid-glass-card {
+  background: linear-gradient(
+    155deg,
+    rgba(19, 17, 23, 0.86) 0%,
+    rgba(11, 10, 14, 0.82) 58%,
+    rgba(22, 12, 16, 0.84) 100%
+  );
+  -webkit-backdrop-filter: blur(14px) saturate(130%);
+  backdrop-filter: blur(14px) saturate(130%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.09),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.65),
+    0 14px 38px rgba(0, 0, 0, 0.64);
+}
+
+.aod-liquid-glass-modal {
+  background: linear-gradient(
+    160deg,
+    rgba(17, 15, 21, 0.92) 0%,
+    rgba(10, 9, 13, 0.94) 65%,
+    rgba(21, 11, 16, 0.92) 100%
+  );
+  -webkit-backdrop-filter: blur(18px) saturate(138%);
+  backdrop-filter: blur(18px) saturate(138%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.11),
+    inset 0 0 28px rgba(130, 28, 44, 0.07),
+    0 26px 80px rgba(0, 0, 0, 0.9);
+}
+
+/* Tactile GPU crimson sheen highlight on buttons & focal cards */
+.aod-crimson-sheen {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+}
+
+.aod-crimson-sheen::after {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  pointer-events: none;
+  background: linear-gradient(
+    112deg,
+    transparent 28%,
+    rgba(166, 36, 58, 0.16) 46%,
+    rgba(242, 238, 233, 0.08) 50%,
+    rgba(166, 36, 58, 0.12) 54%,
+    transparent 72%
+  );
+  transform: translate3d(-115%, 0, 0);
+  opacity: 0;
+  transition:
+    transform 340ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 200ms ease-out;
+  z-index: 1;
+}
+
+.aod-crimson-sheen:hover::after,
+.aod-crimson-sheen:focus-visible::after {
+  transform: translate3d(115%, 0, 0);
+  opacity: 1;
+}
+
+/* Crisp dark obsidian card surface (zero backdrop-filter for 60fps scrolling grids) */
+.aod-gothic-card {
+  background: linear-gradient(180deg, #111015 0%, #0b0a0e 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.05),
+    0 10px 26px rgba(0, 0, 0, 0.55);
+  transition:
+    transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.aod-gothic-card:hover {
+  transform: translate3d(0, -2px, 0);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.09),
+    0 14px 32px rgba(0, 0, 0, 0.72),
+    0 0 22px rgba(130, 28, 44, 0.14);
+}
+
+/* Smooth fast GPU compositor transitions (transform & opacity only) */
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.animate-fadeIn {
+  animation: fadeIn 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes aod-tab-enter-kf {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.aod-tab-enter {
+  animation: aod-tab-enter-kf 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes aod-modal-panel-kf {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.aod-modal-panel {
+  animation: aod-modal-panel-kf 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Epic Achievement Cinematic Keyframes (GPU transform & opacity only) */
+@keyframes aod-epic-flash-kf {
+  0% {
+    opacity: 0;
+    transform: scale(0.65);
+  }
+  22% {
+    opacity: 0.92;
+    transform: scale(1.12);
+  }
+  100% {
+    opacity: 0.32;
+    transform: scale(1);
+  }
+}
+
+@keyframes aod-epic-crest-kf {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 16px, 0) scale(0.6);
+  }
+  65% {
+    opacity: 1;
+    transform: translate3d(0, -2px, 0) scale(1.06);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes aod-epic-glint-kf {
+  0% {
+    transform: translate3d(-135%, 0, 0) rotate(22deg);
+    opacity: 0;
+  }
+  25% {
+    opacity: 0.85;
+  }
+  100% {
+    transform: translate3d(165%, 0, 0) rotate(22deg);
+    opacity: 0;
+  }
+}
+
+@keyframes aod-epic-text-kf {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes aod-epic-timer-kf {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+.aod-epic-flash {
+  animation: aod-epic-flash-kf 1100ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.aod-epic-crest {
+  animation: aod-epic-crest-kf 520ms cubic-bezier(0.22, 1, 0.36, 1) 80ms both;
+}
+
+.aod-epic-glint {
+  animation: aod-epic-glint-kf 950ms cubic-bezier(0.22, 1, 0.36, 1) 360ms both;
+}
+
+.aod-epic-text-1 {
+  animation: aod-epic-text-kf 340ms cubic-bezier(0.22, 1, 0.36, 1) 240ms both;
+}
+
+.aod-epic-text-2 {
+  animation: aod-epic-text-kf 360ms cubic-bezier(0.22, 1, 0.36, 1) 340ms both;
+}
+
+.aod-epic-text-3 {
+  animation: aod-epic-text-kf 360ms cubic-bezier(0.22, 1, 0.36, 1) 440ms both;
+}
+
+.aod-epic-timer {
+  transform-origin: left center;
+  animation: aod-epic-timer-kf 4300ms linear forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+  .aod-crimson-sheen::after {
+    display: none;
   }
 }

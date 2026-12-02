@@ -25,6 +25,7 @@ import {
   type PrivacySettings,
 } from '../../utils/logic.js';
 import { prepareAndUploadMedia } from '../../utils/mediaCompression.js';
+import { ProxiedImage } from '../ProxiedMedia.js';
 import {
   formatHandle,
   RARITY_CONFIG,
@@ -481,8 +482,9 @@ export const AdminUserEditorModal: React.FC<Props> = ({
         <div className="p-4 sm:p-5 border-b border-white/[0.08] flex items-center justify-between gap-3 bg-[#16131c]">
           <div className="flex items-center gap-3 min-w-0">
             <div className="w-12 h-12 rounded-full bg-[#221d2b] border border-white/15 flex items-center justify-center font-title text-lg text-ivory uppercase overflow-hidden shrink-0">
-              <img
-                src={avatarUrl || DEFAULT_AVATAR}
+              <ProxiedImage
+                src={avatarUrl}
+                fallbackSrc={DEFAULT_AVATAR}
                 alt=""
                 loading="lazy"
                 className="w-full h-full object-cover"
@@ -568,8 +570,9 @@ export const AdminUserEditorModal: React.FC<Props> = ({
                   {/* Avatar block */}
                   <div className="p-4 rounded-xl bg-[#17141d] border border-white/[0.07] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                     <div className="flex items-center gap-3.5 min-w-0">
-                      <img
-                        src={avatarUrl || DEFAULT_AVATAR}
+                      <ProxiedImage
+                        src={avatarUrl}
+                        fallbackSrc={DEFAULT_AVATAR}
                         alt=""
                         loading="lazy"
                         className="w-16 h-16 rounded-full object-cover border border-white/15 shrink-0 bg-black"

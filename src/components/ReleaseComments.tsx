@@ -4,6 +4,7 @@ import { Comment } from '../types/index.js';
 import { safeJson } from '../utils/logic.js';
 import { formatHandle, renderEquippedBadge, renderEquippedTitle } from '../utils/cosmetics.js';
 import { dispatchAchievementUnlocked } from './AchievementToast.js';
+import { ProxiedImage } from './ProxiedMedia.js';
 import { RulesModal, hasAcceptedRules } from './RulesModal.js';
 import {
   MessageSquare,
@@ -48,22 +49,26 @@ export const ReleaseComments: React.FC<ReleaseCommentsProps> = ({
   const [replyTo, setReplyTo] = useState<{ id: string; author: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [rulesOpen, setRulesOpen] = useState(false);
 
   const isStaff = Boolean(user && (user.role_id === 'admin' || user.role_id === 'moderator'));
 
   const loadComments = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const res = await authFetch(`/api/archive/${releaseType}/${encodeURIComponent(releaseId)}/comments`, {
         cache: 'no-store',
       });
-      const data = await safeJson<{ comments?: Comment[] }>(res, { comments: [] });
+      const data = await safeJson<{ comments?: Comment[]; error?: string }>(res, { comments: [] });
       if (res.ok) {
         setComments(Array.isArray(data.comments) ? data.comments : []);
+      } else {
+        setLoadError(data.error || 'Не удалось загрузить комментарии.');
       }
     } catch {
-      // silent
+      setLoadError('Ошибка сети при загрузке комментариев.');
     } finally {
       setLoading(false);
     }
@@ -241,6 +246,17 @@ export const ReleaseComments: React.FC<ReleaseCommentsProps> = ({
             <div className="py-4 text-center font-mono text-[11px] text-[#736c64]">
               Загрузка комментариев...
             </div>
+          ) : loadError && comments.length === 0 ? (
+            <div className="py-4 text-center space-y-2">
+              <p className="text-xs text-[#e28593]">{loadError}</p>
+              <button
+                type="button"
+                onClick={loadComments}
+                className="px-3 py-1.5 rounded bg-white/[0.08] hover:bg-white/[0.14] border border-white/[0.12] font-mono text-[11px] text-[#f2eee9] cursor-pointer"
+              >
+                Повторить
+              </button>
+            </div>
           ) : comments.length === 0 ? (
             <div className="py-4 text-center text-xs text-[#736c64]">
               Пока никто не прокомментировал этот релиз.
@@ -259,15 +275,16 @@ export const ReleaseComments: React.FC<ReleaseCommentsProps> = ({
                           : 'bg-[#141319] border-white/[0.05]'
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2 min-w-0">
                           <button
                             type="button"
                             onClick={() => goToProfile(cm.author_nickname)}
                             className={`w-6 h-6 rounded-full overflow-hidden bg-black shrink-0 cursor-pointer ${cm.author_frame || 'border border-white/10'}`}
                           >
-                            <img
-                              src={cm.author_avatar || DEFAULT_AVATAR}
+                            <ProxiedImage
+                              src={cm.author_avatar}
+                              fallbackSrc={DEFAULT_AVATAR}
                               alt={cm.author_name}
                               loading="lazy"
                               className="w-full h-full object-cover"
@@ -316,11 +333,11 @@ export const ReleaseComments: React.FC<ReleaseCommentsProps> = ({
                         </div>
                       </div>
 
-                      <p className="text-xs text-[#ded8ce] leading-relaxed pl-8 whitespace-pre-wrap break-words">
+                      <p className="text-xs text-[#ded8ce] leading-relaxed pl-0 sm:pl-8 whitespace-pre-wrap break-words">
                         {cm.content}
                       </p>
 
-                      <div className="pl-8 pt-0.5">
+                      <div className="pl-0 sm:pl-8 pt-0.5">
                         <button
                           type="button"
                           onClick={() => {
@@ -336,7 +353,7 @@ export const ReleaseComments: React.FC<ReleaseCommentsProps> = ({
                     </div>
 
                     {replies.length > 0 && (
-                      <div className="pl-5 ml-3 border-l border-white/[0.06] space-y-1.5">
+                      <div className="pl-3 sm:pl-5 ml-2 sm:ml-3 border-l border-white/[0.06] space-y-1.5">
                         {replies.map((rep) => {
                           const repHidden = Boolean(rep.is_hidden);
                           return (

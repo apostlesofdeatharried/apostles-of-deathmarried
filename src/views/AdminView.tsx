@@ -4,9 +4,12 @@ import { useAuth, authFetch, setStoredToken } from '../context/AuthContext.js';
 import { useI18n } from '../context/I18nContext.js';
 import { usePlayer } from '../context/PlayerContext.js';
 import { CoverArt } from '../components/CoverArt.js';
+import { ProxiedAudio, ProxiedImage, ProxiedVideo } from '../components/ProxiedMedia.js';
 import { formatDuration, safeJson } from '../utils/logic.js';
+import { attachAudioProxyFallback, resolvePreferredMediaUrl } from '../utils/mediaProxy.js';
 import { prepareAndUploadMedia, AUDIO_ACCEPT_ATTR } from '../utils/mediaCompression.js';
 import { formatHandle } from '../utils/cosmetics.js';
+import { invalidateArchiveCache } from './ArchiveView.js';
 import {
   AdminUserEditorModal,
   AdminUserDetailsPayload,
@@ -417,7 +420,10 @@ export const AdminView: React.FC = () => {
     }
   };
 
+  const adminFetchSeqRef = useRef(0);
+
   const fetchAdminData = async () => {
+    const seq = ++adminFetchSeqRef.current;
     setLoading(true);
     try {
       const noStoreInit: RequestInit = { cache: 'no-store' };
@@ -429,11 +435,20 @@ export const AdminView: React.FC = () => {
         authFetch('/api/admin/reports', noStoreInit),
         fetch('/api/health', noStoreInit),
       ]);
+      if (seq !== adminFetchSeqRef.current) return;
 
       if (resPosts.ok) setAllPostsList((await safeJson<any>(resPosts, {})).posts || []);
       if (resCreations.ok) setAllCreationsList((await safeJson<any>(resCreations, {})).creations || []);
       if (resReports.ok) setReportsList((await safeJson<any>(resReports, {})).reports || []);
       if (resHealth.ok) setHealthStatus(await safeJson<any>(resHealth, null));
+
+      if (!resPosts.ok && !resCreations.ok && !resReports.ok) {
+        setErrorMessage(
+          lang === 'ru'
+            ? 'Не удалось загрузить данные модерации. Проверьте соединение.'
+            : 'Failed to load moderation data. Check your connection.'
+        );
+      }
 
       if (adminFlag) {
         const [resStats, resUsers, resAlb, resSng, resAud, resGame, resQuiz, resLb] = await Promise.all([
@@ -446,6 +461,15 @@ export const AdminView: React.FC = () => {
           authFetch('/api/admin/quiz-questions', noStoreInit),
           authFetch(`/api/admin/leaderboard?timeframe=${encodeURIComponent(lbTimeframe)}&game=${encodeURIComponent(lbGameFilter)}`, noStoreInit),
         ]);
+        if (seq !== adminFetchSeqRef.current) return;
+
+        if (!resStats.ok && !resUsers.ok && !resAlb.ok) {
+          setErrorMessage(
+            lang === 'ru'
+              ? 'Не удалось загрузить данные администратора. Попробуйте обновить страницу.'
+              : 'Failed to load admin data. Try refreshing the page.'
+          );
+        }
 
         if (resStats.ok) setStats((await safeJson<any>(resStats, {})).stats);
         if (resUsers.ok) {
@@ -482,10 +506,18 @@ export const AdminView: React.FC = () => {
           }
         }
       }
-    } catch (e) {
+    } catch (e: any) {
       console.error('Error fetching admin data:', e);
+      if (seq === adminFetchSeqRef.current) {
+        setErrorMessage(
+          e?.message ||
+            (lang === 'ru' ? 'Ошибка сети при загрузке панели управления.' : 'Network error loading admin panel.')
+        );
+      }
     } finally {
-      setLoading(false);
+      if (seq === adminFetchSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -653,17 +685,33 @@ export const AdminView: React.FC = () => {
     }
   }, [user]);
 
-  // Audio Duration Auto-Detection Helper
+  // Audio Duration Auto-Detection Helper (with automatic VPN proxy fallback + cleanup)
   const autoDetectDuration = (url: string, callback: (duration: number) => void) => {
     if (!url) return;
     try {
       const tempAudio = new Audio();
-      tempAudio.src = url;
-      tempAudio.addEventListener('loadedmetadata', () => {
-        if (tempAudio.duration && isFinite(tempAudio.duration)) {
-          callback(Math.round(tempAudio.duration));
-        }
+      tempAudio.preload = 'metadata';
+      tempAudio.src = resolvePreferredMediaUrl(url);
+      let detach: (() => void) | null = null;
+      const cleanup = () => {
+        detach?.();
+        detach = null;
+        tempAudio.removeAttribute('src');
+        tempAudio.load();
+      };
+      detach = attachAudioProxyFallback(tempAudio, url, {
+        onFatalError: cleanup,
       });
+      tempAudio.addEventListener(
+        'loadedmetadata',
+        () => {
+          if (tempAudio.duration && isFinite(tempAudio.duration)) {
+            callback(Math.round(tempAudio.duration));
+          }
+          cleanup();
+        },
+        { once: true }
+      );
     } catch {
       // Audio duration detection fallback
     }
@@ -778,6 +826,7 @@ export const AdminView: React.FC = () => {
           ? lang === 'ru' ? 'Релиз успешно обновлен' : 'Album updated successfully'
           : lang === 'ru' ? 'Новый релиз добавлен в архив' : 'New album created'
       );
+      invalidateArchiveCache();
       resetAlbumForm();
       await fetchAdminData();
     } catch (e: any) {
@@ -874,6 +923,7 @@ export const AdminView: React.FC = () => {
           ? lang === 'ru' ? 'Сингл успешно обновлен' : 'Single updated'
           : lang === 'ru' ? 'Сингл добавлен в архив' : 'Single inscribed'
       );
+      invalidateArchiveCache();
       resetSingleForm();
       await fetchAdminData();
     } catch (e: any) {
@@ -965,6 +1015,7 @@ export const AdminView: React.FC = () => {
           ? lang === 'ru' ? 'Трек успешно обновлен и сохранён' : 'Track updated and saved'
           : lang === 'ru' ? 'Трек добавлен в альбом и сохранён' : 'Track added to album'
       );
+      invalidateArchiveCache();
       resetTrackForm();
       await fetchAdminData();
     } catch (e: any) {
@@ -1036,12 +1087,15 @@ export const AdminView: React.FC = () => {
 
       if (res.ok) {
         if (deleteModal.type === 'album') {
+          invalidateArchiveCache();
           if (editingAlbumId === deleteModal.id) resetAlbumForm();
           if (trackAlbumId === deleteModal.id) resetTrackForm();
-        } else if (deleteModal.type === 'track' && editingTrackId === deleteModal.id) {
-          resetTrackForm();
-        } else if (deleteModal.type === 'single' && editingSingleId === deleteModal.id) {
-          resetSingleForm();
+        } else if (deleteModal.type === 'track') {
+          invalidateArchiveCache();
+          if (editingTrackId === deleteModal.id) resetTrackForm();
+        } else if (deleteModal.type === 'single') {
+          invalidateArchiveCache();
+          if (editingSingleId === deleteModal.id) resetSingleForm();
         }
 
         if (deleteModal.type === 'leaderboard_clear') {
@@ -1452,12 +1506,11 @@ export const AdminView: React.FC = () => {
                 {albumCoverUrl && (
                   <div className="mt-2.5 flex items-center justify-between gap-3 p-2 bg-[#16151a] border border-white/[0.06] rounded-lg">
                     <div className="flex items-center gap-3 min-w-0">
-                      <img
+                      <ProxiedImage
                         src={albumCoverUrl}
                         alt="Album cover preview"
                         loading="lazy"
                         className="w-12 h-12 object-cover rounded shadow shrink-0"
-                        onError={(e) => ((e.target as HTMLElement).style.display = 'none')}
                       />
                       <div className="text-[11px] text-ash truncate">
                         {lang === 'ru' ? 'Предпросмотр обложки' : 'Cover Preview'}
@@ -1868,7 +1921,7 @@ export const AdminView: React.FC = () => {
                           </span>
                         </span>
                       </div>
-                      <audio controls preload="none" src={trackAudioUrl} className="w-full h-8 rounded" />
+                      <ProxiedAudio controls preload="none" src={trackAudioUrl} className="w-full h-8 rounded" />
                     </div>
                   )}
                 </div>
@@ -2030,12 +2083,11 @@ export const AdminView: React.FC = () => {
                 {singleCoverUrl && (
                   <div className="mt-2 flex items-center justify-between gap-3 p-2 bg-[#16151a] border border-white/[0.06] rounded-lg">
                     <div className="flex items-center gap-3 min-w-0">
-                      <img
+                      <ProxiedImage
                         src={singleCoverUrl}
                         alt="Single cover preview"
                         loading="lazy"
                         className="w-12 h-12 object-cover rounded shadow shrink-0"
-                        onError={(e) => ((e.target as HTMLElement).style.display = 'none')}
                       />
                       <div className="text-[11px] text-ash truncate">
                         {lang === 'ru' ? 'Предпросмотр обложки' : 'Cover Preview'}
@@ -2127,7 +2179,7 @@ export const AdminView: React.FC = () => {
                         {lang === 'ru' ? `Привязано: ${singleAudioUrl}` : `Attached: ${singleAudioUrl}`}
                       </span>
                     </div>
-                    <audio controls preload="none" src={singleAudioUrl} className="w-full h-8 rounded" />
+                    <ProxiedAudio controls preload="none" src={singleAudioUrl} className="w-full h-8 rounded" />
                   </div>
                 )}
               </div>
@@ -2728,7 +2780,13 @@ export const AdminView: React.FC = () => {
                     <div className="flex items-start sm:items-center gap-3.5 min-w-0">
                       <div className="w-11 h-11 rounded-full bg-[#1c1a24] border border-white/10 flex items-center justify-center font-title text-base text-ivory uppercase overflow-hidden shrink-0">
                         {u.avatar_url ? (
-                          <img src={u.avatar_url} alt={displayName} loading="lazy" className="w-full h-full object-cover" />
+                          <ProxiedImage
+                            src={u.avatar_url}
+                            alt={displayName}
+                            loading="lazy"
+                            fallback={<span>{displayName?.[0] || 'A'}</span>}
+                            className="w-full h-full object-cover"
+                          />
                         ) : (
                           displayName?.[0] || 'A'
                         )}
@@ -3332,7 +3390,7 @@ export const AdminView: React.FC = () => {
 
                       {post.media_url && (
                         <div className="rounded-lg overflow-hidden max-h-60 border border-white/10 bg-black">
-                          <img src={post.media_url} alt={post.title} loading="lazy" className="max-h-60 object-contain" />
+                          <ProxiedImage src={post.media_url} alt={post.title} loading="lazy" className="max-h-60 object-contain" />
                         </div>
                       )}
                     </div>
@@ -3454,11 +3512,11 @@ export const AdminView: React.FC = () => {
                       {creation.media_url && (
                         <div className="rounded-lg overflow-hidden max-h-72 border border-white/10 bg-black flex items-center justify-center p-2">
                           {creation.media_type === 'image' ? (
-                            <img src={creation.media_url} alt={creation.title} loading="lazy" className="max-h-72 object-contain" />
+                            <ProxiedImage src={creation.media_url} alt={creation.title} loading="lazy" className="max-h-72 object-contain" />
                           ) : creation.media_type === 'video' ? (
-                            <video src={creation.media_url} controls className="max-h-72 w-full" />
+                            <ProxiedVideo src={creation.media_url} controls className="max-h-72 w-full" />
                           ) : (
-                            <audio src={creation.media_url} controls preload="none" className="w-full max-w-md my-4" />
+                            <ProxiedAudio src={creation.media_url} controls preload="none" className="w-full max-w-md my-4" />
                           )}
                         </div>
                       )}
@@ -3895,8 +3953,9 @@ export const AdminView: React.FC = () => {
                         #{idx + 1 < 10 ? `0${idx + 1}` : idx + 1}
                       </span>
                       <div className="w-9 h-9 rounded-full overflow-hidden bg-black border border-white/10 shrink-0">
-                        <img
-                          src={entry.avatar_url || '/assets/aistudio/photo_2026-09-21_19-56-44_8c854c0f.jpg'}
+                        <ProxiedImage
+                          src={entry.avatar_url}
+                          fallbackSrc="/assets/aistudio/photo_2026-09-21_19-56-44_8c854c0f.jpg"
                           alt={entry.nickname}
                           loading="lazy"
                           className="w-full h-full object-cover"

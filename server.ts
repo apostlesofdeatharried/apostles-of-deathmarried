@@ -32,8 +32,11 @@ import {
 } from './server/cloudSync.js';
 import {
   buildS3PublicMediaUrl,
+  clampHttpByteRange,
   guessMediaContentType,
+  MAX_MEDIA_PROXY_CHUNK_BYTES,
   normalizeUploadSubpath,
+  s3GetMediaObjectRange,
 } from './server/s3Storage.js';
 import { runSupabaseToS3Migration } from './server/s3Migration.js';
 import {
@@ -152,8 +155,12 @@ app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 app.use(cookieParser());
 
-// Disable HTTP/CDN/browser caching on all /api/* responses so admin edits appear immediately
-app.use('/api', (_req: Request, res: Response, next: NextFunction) => {
+// Disable HTTP/CDN/browser caching on API responses (except cacheable /api/media-proxy/* media streams)
+app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+  if (req.path.startsWith('/media-proxy')) {
+    next();
+    return;
+  }
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   res.setHeader('Pragma', 'no-cache');
   res.setHeader('Expires', '0');
@@ -219,16 +226,22 @@ async function flushCloudBackupAndRespond(
   res.status(statusCode).json(body);
 }
 
+const CLOUD_READ_SYNC_TTL_MS = 15000;
+
 // Cold-start restore + ETag-based warm-container sync + write-through backup on mutations.
 // CRITICAL: DB backup upload to cloud storage (Yandex S3 or Supabase fallback) ONLY runs after successful mutating requests (POST/PUT/PATCH/DELETE).
 app.use(async (req: Request, res: Response, next: NextFunction) => {
   const isUploadsRequest = req.path.startsWith('/uploads');
-  const needsDbSync = req.path.startsWith('/api') || (isUploadsRequest && !isS3Configured());
+  const isMediaProxyRequest = req.path.startsWith('/api/media-proxy/');
+  const needsDbSync =
+    (req.path.startsWith('/api') && !isMediaProxyRequest) ||
+    ((isUploadsRequest || isMediaProxyRequest) && !isS3Configured());
   if (needsDbSync) {
     if (isCloudStorageConfigured()) {
       await ensureCloudDatabaseRestored();
 
-      const isApiRoute = req.path.startsWith('/api') && req.path !== '/api/health';
+      const isApiRoute =
+        req.path.startsWith('/api') && req.path !== '/api/health' && !isMediaProxyRequest;
       if (isApiRoute && getCloudSyncStatus().cloudRestoreStatus === 'failed') {
         res.status(503).json({
           error: 'База данных временно недоступна (ошибка восстановления из облачного хранилища). Повторите попытку через пару секунд.',
@@ -250,7 +263,7 @@ app.use(async (req: Request, res: Response, next: NextFunction) => {
         }
         res.locals.cloudSyncPreChecked = true;
       } else if (isApiRoute && (req.method === 'GET' || req.method === 'HEAD')) {
-        await syncIfCloudNewer({ minIntervalMs: 0 });
+        await syncIfCloudNewer({ minIntervalMs: CLOUD_READ_SYNC_TTL_MS });
         res.locals.cloudSyncPreChecked = true;
       }
 
@@ -3121,7 +3134,10 @@ async function syncLatestCloudDbBeforeGame(res: Response, isMutation = false): P
     });
     return false;
   }
-  const pullRes = await syncIfCloudNewer({ force: isMutation, minIntervalMs: 0 });
+  const pullRes = await syncIfCloudNewer({
+    force: isMutation,
+    minIntervalMs: isMutation ? 0 : CLOUD_READ_SYNC_TTL_MS,
+  });
   if (isMutation && pullRes.error) {
     res.status(503).json({
       error: 'Не удалось синхронизировать актуальное состояние базы данных. Повторите попытку через пару секунд.',
@@ -9430,6 +9446,237 @@ app.post('/api/upload', uploadRateLimit, requireAuth, (req: AuthRequest, res: Re
   });
 });
 
+async function serveFallbackUploadMedia(
+  normalizedSubpath: string,
+  req: Request,
+  res: Response,
+  next?: NextFunction
+): Promise<void> {
+  const filename = path.basename(normalizedSubpath);
+  if (!filename || filename.includes('..')) {
+    res.status(400).end();
+    return;
+  }
+
+  const diskCandidate = path.join(uploadDir, filename);
+  const publicUploadsDir = path.resolve(process.cwd(), 'public', 'uploads');
+  const publicCandidate = path.join(publicUploadsDir, filename);
+  const resolvedDiskFile =
+    isPathInsideDir(uploadDir, diskCandidate) && fs.existsSync(diskCandidate)
+      ? diskCandidate
+      : isPathInsideDir(publicUploadsDir, publicCandidate) && fs.existsSync(publicCandidate)
+        ? publicCandidate
+        : null;
+
+  if (resolvedDiskFile) {
+    if (next) {
+      next();
+      return;
+    }
+    const stat = fs.statSync(resolvedDiskFile);
+    const total = stat.size;
+    const contentType = guessMediaContentType(filename, 'application/octet-stream');
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, s-maxage=31536000, immutable');
+
+    const effectiveRange = clampHttpByteRange(
+      typeof req.headers.range === 'string' ? req.headers.range : undefined,
+      MAX_MEDIA_PROXY_CHUNK_BYTES
+    );
+    if (req.headers.range && !effectiveRange) {
+      res.status(416);
+      res.setHeader('Content-Range', `bytes */${total}`);
+      res.end();
+      return;
+    }
+
+    let start = 0;
+    let end = total > 0 ? total - 1 : 0;
+    let status = 200;
+    if (effectiveRange) {
+      const m = /^bytes=(\d*)-(\d*)$/i.exec(effectiveRange);
+      if (m) {
+        if (m[1] === '' && m[2] !== '') {
+          const suffix = parseInt(m[2], 10);
+          start = Math.max(0, total - suffix);
+          end = Math.max(start, total - 1);
+        } else {
+          start = parseInt(m[1], 10);
+          end = Math.min(parseInt(m[2], 10), total - 1);
+        }
+        if (start >= total || start > end) {
+          res.status(416);
+          res.setHeader('Content-Range', `bytes */${total}`);
+          res.end();
+          return;
+        }
+        status = 206;
+      }
+    } else if (
+      (contentType.startsWith('audio/') || contentType.startsWith('video/')) &&
+      total > MAX_MEDIA_PROXY_CHUNK_BYTES
+    ) {
+      start = 0;
+      end = Math.min(MAX_MEDIA_PROXY_CHUNK_BYTES - 1, total - 1);
+      status = 206;
+    }
+
+    const length = total === 0 ? 0 : end - start + 1;
+    res.status(status);
+    if (status === 206) {
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+    }
+    res.setHeader('Content-Length', String(length));
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    const fd = fs.openSync(resolvedDiskFile, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(length);
+      if (length > 0) {
+        fs.readSync(fd, buf, 0, length, start);
+      }
+      res.end(buf);
+    } finally {
+      fs.closeSync(fd);
+    }
+    return;
+  }
+
+  try {
+    const row = db
+      .prepare('SELECT mime_type, byte_size, data FROM uploaded_blobs WHERE filename = ?')
+      .get(filename) as { mime_type: string; byte_size: number; data: Buffer } | undefined;
+
+    if (row && row.data) {
+      const buffer = Buffer.isBuffer(row.data) ? row.data : Buffer.from(row.data);
+      const total = buffer.length;
+      res.setHeader('Content-Type', row.mime_type || guessMediaContentType(filename, 'application/octet-stream'));
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'public, max-age=31536000, s-maxage=31536000, immutable');
+
+      const range = req.headers.range;
+      if (range) {
+        const match = /^bytes=(\d*)-(\d*)$/i.exec(range.trim());
+        if (match) {
+          let start: number;
+          let end: number;
+          if (match[1] === '' && match[2] !== '') {
+            const suffix = Math.min(parseInt(match[2], 10), MAX_MEDIA_PROXY_CHUNK_BYTES);
+            start = Math.max(0, total - suffix);
+            end = total - 1;
+          } else {
+            start = match[1] ? parseInt(match[1], 10) : 0;
+            const requestedEnd = match[2] ? Math.min(parseInt(match[2], 10), total - 1) : total - 1;
+            end = Math.min(requestedEnd, start + MAX_MEDIA_PROXY_CHUNK_BYTES - 1, total - 1);
+          }
+          if (!isNaN(start) && !isNaN(end) && start >= 0 && start < total && start <= end) {
+            res.status(206);
+            res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+            res.setHeader('Content-Length', String(end - start + 1));
+            res.end(req.method === 'HEAD' ? undefined : buffer.subarray(start, end + 1));
+            return;
+          }
+          res.status(416);
+          res.setHeader('Content-Range', `bytes */${total}`);
+          res.end();
+          return;
+        }
+      }
+
+      res.setHeader('Content-Length', String(total));
+      res.end(req.method === 'HEAD' ? undefined : buffer);
+      return;
+    }
+
+    // Clamp open-ended/oversized Range headers before proxying from Supabase so Vercel responses stay <= 1.5 MiB
+    const effectiveRange = clampHttpByteRange(
+      typeof req.headers.range === 'string' ? req.headers.range : undefined,
+      MAX_MEDIA_PROXY_CHUNK_BYTES
+    );
+
+    // Fallback to Supabase Storage (supports audio seeking via HTTP Range / 206 Partial Content)
+    const cloudMedia = await fetchMediaFromSupabase(filename, effectiveRange);
+    if (cloudMedia) {
+      res.status(cloudMedia.status);
+      res.setHeader('Content-Type', cloudMedia.contentType);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'public, max-age=31536000, s-maxage=31536000, immutable');
+      if (cloudMedia.contentRange) {
+        res.setHeader('Content-Range', cloudMedia.contentRange);
+      }
+      if (cloudMedia.status === 416) {
+        res.end();
+        return;
+      }
+      res.setHeader('Content-Length', cloudMedia.contentLength || String(cloudMedia.body.length));
+      res.end(req.method === 'HEAD' ? undefined : cloudMedia.body);
+      return;
+    }
+
+    res.status(404).json({ error: 'Uploaded file not found' });
+  } catch (err) {
+    console.error('[Uploads] Error serving uploaded media:', err);
+    res.status(500).end();
+  }
+}
+
+// Same-origin media proxy for users behind VPN/firewalls that block direct Yandex Object Storage S3 hosts.
+// Streams strictly from uploads/<subpath> with clamped HTTP Range (<= 1.5 MiB) so Vercel Serverless never overflows.
+app.get('/api/media-proxy/*', async (req: Request, res: Response) => {
+  const rawSubpath = String(req.params[0] || '');
+  let decodedSubpath = rawSubpath;
+  try {
+    decodedSubpath = decodeURIComponent(rawSubpath);
+  } catch {
+    res.status(400).json({ error: 'Invalid media path' });
+    return;
+  }
+
+  const normalizedSubpath = normalizeUploadSubpath(decodedSubpath);
+  if (!normalizedSubpath) {
+    res.status(400).json({ error: 'Invalid media path' });
+    return;
+  }
+
+  if (isS3Configured()) {
+    const s3Key = `uploads/${normalizedSubpath}`;
+    try {
+      const s3Range = await s3GetMediaObjectRange(
+        s3Key,
+        typeof req.headers.range === 'string' ? req.headers.range : undefined
+      );
+      if (!s3Range.notFound) {
+        res.status(s3Range.status);
+        res.setHeader('Content-Type', s3Range.contentType);
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('Cache-Control', 'public, max-age=31536000, s-maxage=31536000, immutable');
+        if (s3Range.etag) {
+          res.setHeader('ETag', s3Range.etag);
+        }
+        if (s3Range.contentRange) {
+          res.setHeader('Content-Range', s3Range.contentRange);
+        }
+        if (s3Range.status === 416) {
+          res.end();
+          return;
+        }
+        res.setHeader('Content-Length', String(s3Range.contentLength));
+        res.end(req.method === 'HEAD' ? undefined : s3Range.body);
+        return;
+      }
+    } catch (err: any) {
+      console.error('[MediaProxy] S3 range fetch failed:', s3Key, err?.message || err);
+      res.status(502).json({ error: 'Failed to stream media from object storage' });
+      return;
+    }
+  }
+
+  await serveFallbackUploadMedia(normalizedSubpath, req, res);
+});
+
 // Serve /uploads/* via 302 direct redirect to Yandex Object Storage when S3 is configured,
 // otherwise fall back to local disk / SQLite uploaded_blobs / Supabase Storage (with HTTP Range streaming)
 app.get('/uploads/*', async (req: Request, res: Response, next: NextFunction) => {
@@ -9455,109 +9702,7 @@ app.get('/uploads/*', async (req: Request, res: Response, next: NextFunction) =>
     return;
   }
 
-  const filename = path.basename(normalizedSubpath);
-  if (!filename || filename.includes('..')) {
-    res.status(400).end();
-    return;
-  }
-
-  const diskCandidate = path.join(uploadDir, filename);
-  const publicUploadsDir = path.resolve(process.cwd(), 'public', 'uploads');
-  const publicCandidate = path.join(publicUploadsDir, filename);
-  if (
-    (isPathInsideDir(uploadDir, diskCandidate) && fs.existsSync(diskCandidate)) ||
-    (isPathInsideDir(publicUploadsDir, publicCandidate) && fs.existsSync(publicCandidate))
-  ) {
-    next();
-    return;
-  }
-
-  try {
-    const row = db.prepare('SELECT mime_type, byte_size, data FROM uploaded_blobs WHERE filename = ?').get(filename) as
-      | { mime_type: string; byte_size: number; data: Buffer }
-      | undefined;
-
-    if (row && row.data) {
-      const buffer = Buffer.isBuffer(row.data) ? row.data : Buffer.from(row.data);
-      const total = buffer.length;
-      res.setHeader('Content-Type', row.mime_type || 'application/octet-stream');
-      res.setHeader('Accept-Ranges', 'bytes');
-      res.setHeader('Cache-Control', 'public, max-age=31536000, s-maxage=31536000, immutable');
-
-      const MAX_SERVERLESS_RANGE_BYTES = 1572864; // 1.5 MiB (< 4.5 MB Vercel Serverless limit)
-      const range = req.headers.range;
-      if (range) {
-        const match = /^bytes=(\d*)-(\d*)$/i.exec(range.trim());
-        if (match) {
-          let start: number;
-          let end: number;
-          if (match[1] === '' && match[2] !== '') {
-            const suffix = Math.min(parseInt(match[2], 10), MAX_SERVERLESS_RANGE_BYTES);
-            start = Math.max(0, total - suffix);
-            end = total - 1;
-          } else {
-            start = match[1] ? parseInt(match[1], 10) : 0;
-            const requestedEnd = match[2] ? Math.min(parseInt(match[2], 10), total - 1) : total - 1;
-            end = Math.min(requestedEnd, start + MAX_SERVERLESS_RANGE_BYTES - 1, total - 1);
-          }
-          if (!isNaN(start) && !isNaN(end) && start >= 0 && start < total && start <= end) {
-            res.status(206);
-            res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
-            res.setHeader('Content-Length', String(end - start + 1));
-            res.end(buffer.subarray(start, end + 1));
-            return;
-          }
-          res.status(416);
-          res.setHeader('Content-Range', `bytes */${total}`);
-          res.end();
-          return;
-        }
-      }
-
-      res.setHeader('Content-Length', String(total));
-      res.end(buffer);
-      return;
-    }
-
-    // Clamp open-ended/oversized Range headers before proxying from Supabase so Vercel responses stay <= 1.5 MiB
-    let effectiveRange = typeof req.headers.range === 'string' ? req.headers.range.trim() : undefined;
-    if (effectiveRange) {
-      const match = /^bytes=(\d*)-(\d*)$/i.exec(effectiveRange);
-      if (match && match[1] !== '') {
-        const start = parseInt(match[1], 10);
-        const rawEnd = match[2] ? parseInt(match[2], 10) : NaN;
-        if (!Number.isNaN(start)) {
-          if (Number.isNaN(rawEnd) || rawEnd - start + 1 > 1572864) {
-            effectiveRange = `bytes=${start}-${start + 1572864 - 1}`;
-          }
-        }
-      }
-    }
-
-    // Fallback to Supabase Storage (supports audio seeking via HTTP Range / 206 Partial Content)
-    const cloudMedia = await fetchMediaFromSupabase(filename, effectiveRange);
-    if (cloudMedia) {
-      res.status(cloudMedia.status);
-      res.setHeader('Content-Type', cloudMedia.contentType);
-      res.setHeader('Accept-Ranges', 'bytes');
-      res.setHeader('Cache-Control', 'public, max-age=31536000, s-maxage=31536000, immutable');
-      if (cloudMedia.contentRange) {
-        res.setHeader('Content-Range', cloudMedia.contentRange);
-      }
-      if (cloudMedia.status === 416) {
-        res.end();
-        return;
-      }
-      res.setHeader('Content-Length', cloudMedia.contentLength || String(cloudMedia.body.length));
-      res.end(cloudMedia.body);
-      return;
-    }
-
-    res.status(404).json({ error: 'Uploaded file not found' });
-  } catch (err) {
-    console.error('[Uploads] Error serving uploaded media:', err);
-    res.status(500).end();
-  }
+  await serveFallbackUploadMedia(normalizedSubpath, req, res, next);
 });
 
 // Serve uploaded static files & audio/asset resources

@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { useAuth } from '../context/AuthContext.js';
 import { useI18n } from '../context/I18nContext.js';
 import { safeJson } from '../utils/logic.js';
+import { GothicCornerOrnaments } from './GothicOrnament.js';
 import {
   X,
   Lock,
@@ -292,12 +293,13 @@ export const AuthModal: React.FC = () => {
 
   return (
     <div
-      className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/85 backdrop-blur-md overflow-y-auto"
+      className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/85 backdrop-blur-md overflow-y-auto animate-fadeIn"
       role="dialog"
       aria-modal="true"
       aria-labelledby="auth-modal-title"
     >
-      <div className="relative w-full max-w-md max-h-[92dvh] overflow-y-auto bg-[#0c0b0e] border border-white/[0.12] rounded-xl p-5 sm:p-8 shadow-2xl my-auto">
+      <div className="relative w-full max-w-md max-h-[92dvh] overflow-y-auto aod-liquid-glass-modal aod-modal-panel border border-white/[0.12] rounded-xl p-5 sm:p-8 my-auto">
+        <GothicCornerOrnaments variant="crimson" className="opacity-70" />
         {/* Close button */}
         <button
           type="button"
@@ -468,7 +470,7 @@ export const AuthModal: React.FC = () => {
                 <button
                   type="submit"
                   disabled={loading}
-                  className="w-full py-2.5 rounded-lg text-xs font-mono font-semibold tracking-wider uppercase bg-[#5a1622] hover:bg-[#721b2b] text-[#f2eee9] border border-[#821c2c] transition-colors disabled:opacity-50 cursor-pointer mt-2"
+                  className="aod-crimson-sheen w-full py-2.5 rounded-lg text-xs font-mono font-semibold tracking-wider uppercase bg-[#5a1622] hover:bg-[#721b2b] text-[#f2eee9] border border-[#9e283b]/80 transition-colors disabled:opacity-50 cursor-pointer mt-2"
                 >
                   {loading ? (lang === 'ru' ? 'Вход...' : 'Signing in...') : t('loginBtn')}
                 </button>
@@ -746,7 +748,7 @@ export const AuthModal: React.FC = () => {
                 <button
                   type="submit"
                   disabled={loading || captchaLoading}
-                  className="w-full py-2.5 rounded-lg text-xs font-mono font-semibold tracking-wider uppercase bg-[#5a1622] hover:bg-[#721b2b] text-[#f2eee9] border border-[#821c2c] transition-colors disabled:opacity-50 cursor-pointer mt-2"
+                  className="aod-crimson-sheen w-full py-2.5 rounded-lg text-xs font-mono font-semibold tracking-wider uppercase bg-[#5a1622] hover:bg-[#721b2b] text-[#f2eee9] border border-[#9e283b]/80 transition-colors disabled:opacity-50 cursor-pointer mt-2"
                 >
                   {loading ? (lang === 'ru' ? 'Создание...' : 'Creating account...') : t('registerBtn')}
                 </button>

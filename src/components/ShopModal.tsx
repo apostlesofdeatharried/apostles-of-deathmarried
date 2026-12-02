@@ -3,6 +3,7 @@ import { useAuth, authFetch } from '../context/AuthContext.js';
 import { useI18n } from '../context/I18nContext.js';
 import { ShopItem, ShopCategory, ItemRarity } from '../types/index.js';
 import { dispatchAchievementUnlocked } from './AchievementToast.js';
+import { ProxiedImage } from './ProxiedMedia.js';
 import { safeJson } from '../utils/logic.js';
 import {
   RARITY_CONFIG,
@@ -51,18 +52,24 @@ export const ShopModal: React.FC<ShopModalProps> = ({ isOpen, onClose }) => {
   const itemsCountRef = useRef(0);
   itemsCountRef.current = items.length;
 
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+
   const loadItems = useCallback(async (silent: boolean = false) => {
     if (!silent && itemsCountRef.current === 0) {
       setLoading(true);
     }
+    setCatalogError(null);
     try {
       const res = await authFetch('/api/shop/items', { cache: 'no-store' });
-      const data = await safeJson<{ items?: ShopItem[] }>(res, { items: [] });
+      const data = await safeJson<{ items?: ShopItem[]; error?: string }>(res, { items: [] });
       if (res.ok) {
         setItems(data.items || []);
+      } else {
+        setCatalogError(data.error || 'Failed to load catalog');
       }
-    } catch (e) {
+    } catch (e: any) {
       console.error(e);
+      setCatalogError(e?.message || 'Network error');
     } finally {
       setLoading(false);
     }
@@ -222,14 +229,14 @@ export const ShopModal: React.FC<ShopModalProps> = ({ isOpen, onClose }) => {
 
   return (
     <div
-      className="fixed inset-0 z-[110] flex items-center justify-center p-2.5 sm:p-4 bg-black/88"
+      className="fixed inset-0 z-[110] flex items-center justify-center p-2.5 sm:p-4 bg-black/82 backdrop-blur-md animate-fadeIn"
       role="dialog"
       aria-modal="true"
       aria-label={t('shopTitle')}
     >
-      <div className="relative w-full max-w-5xl bg-[#0c0b0e] border border-white/[0.12] rounded-xl shadow-[0_24px_70px_rgba(0,0,0,0.92)] overflow-hidden flex flex-col max-h-[92dvh]">
+      <div className="relative w-full max-w-5xl aod-liquid-glass-modal aod-modal-panel rounded-xl shadow-[0_24px_70px_rgba(0,0,0,0.92)] overflow-hidden flex flex-col max-h-[92dvh]">
         {/* Header Bar */}
-        <div className="flex items-center justify-between px-5 sm:px-6 py-4 border-b border-white/[0.08] bg-[#111015]">
+        <div className="flex items-center justify-between px-5 sm:px-6 py-4 border-b border-white/[0.08] bg-[#111015]/80">
           <div className="flex items-center gap-3">
             <div className="w-8 h-8 rounded-lg bg-[#821c2c]/20 border border-[#821c2c]/45 flex items-center justify-center text-[#e8909c]">
               <ShoppingBag className="w-4 h-4" />
@@ -285,6 +292,18 @@ export const ShopModal: React.FC<ShopModalProps> = ({ isOpen, onClose }) => {
         </div>
 
         {/* Feedback Messages */}
+        {catalogError && (
+          <div className="mx-5 sm:mx-6 mt-3 px-4 py-2 rounded-lg bg-[#3d1820] border border-[#8a2a38] text-xs text-white flex items-center justify-between gap-3">
+            <span>{catalogError}</span>
+            <button
+              type="button"
+              onClick={() => loadItems(false)}
+              className="px-2.5 py-1 rounded bg-white/10 hover:bg-white/20 font-mono text-[11px] uppercase tracking-wider cursor-pointer shrink-0"
+            >
+              {lang === 'ru' ? 'Повторить' : 'Retry'}
+            </button>
+          </div>
+        )}
         {errorMsg && (
           <div className="mx-5 sm:mx-6 mt-3 px-4 py-2 rounded-lg bg-[#3d1820] border border-[#8a2a38] text-xs text-white">
             {errorMsg}
@@ -323,8 +342,9 @@ export const ShopModal: React.FC<ShopModalProps> = ({ isOpen, onClose }) => {
                     activeFrame || 'border border-white/20'
                   }`}
                 >
-                  <img
-                    src={user?.avatar_url || '/assets/aistudio/photo_2026-09-21_19-56-44_8c854c0f.jpg'}
+                  <ProxiedImage
+                    src={user?.avatar_url}
+                    fallbackSrc="/assets/aistudio/photo_2026-09-21_19-56-44_8c854c0f.jpg"
                     alt="Preview"
                     loading="lazy"
                     className="w-full h-full object-cover"
@@ -550,8 +570,9 @@ export const ShopModal: React.FC<ShopModalProps> = ({ isOpen, onClose }) => {
                       {item.category === 'frame' && (
                         <div className="py-2 px-3 rounded-lg bg-[#0b0a0e] border border-white/[0.06] flex items-center gap-3">
                           <div className={`w-10 h-10 rounded-full bg-[#1b1922] overflow-hidden shrink-0 ${item.preview_value}`}>
-                            <img
-                              src={user?.avatar_url || '/assets/aistudio/photo_2026-09-21_19-56-44_8c854c0f.jpg'}
+                            <ProxiedImage
+                              src={user?.avatar_url}
+                              fallbackSrc="/assets/aistudio/photo_2026-09-21_19-56-44_8c854c0f.jpg"
                               alt=""
                               loading="lazy"
                               className="w-full h-full object-cover opacity-85"
@@ -660,7 +681,7 @@ export const ShopModal: React.FC<ShopModalProps> = ({ isOpen, onClose }) => {
                           type="button"
                           onClick={() => handleBuy(item)}
                           disabled={(Boolean(user) && !canAfford) || actionLoading === item.id}
-                          className="flex-1 text-[11px] font-mono uppercase tracking-wider py-1.5 rounded-lg bg-[#5a1622]/85 hover:bg-[#721b2b] border border-[#821c2c] disabled:bg-white/[0.05] disabled:border-white/[0.08] disabled:opacity-45 disabled:cursor-not-allowed text-white transition-colors cursor-pointer"
+                          className="aod-crimson-sheen flex-1 text-[11px] font-mono uppercase tracking-wider py-1.5 rounded-lg bg-[#5a1622]/85 hover:bg-[#721b2b] border border-[#821c2c] disabled:bg-white/[0.05] disabled:border-white/[0.08] disabled:opacity-45 disabled:cursor-not-allowed text-white transition-colors cursor-pointer"
                         >
                           {!user
                             ? lang === 'ru'

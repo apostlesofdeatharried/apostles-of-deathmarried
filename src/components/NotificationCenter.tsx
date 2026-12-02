@@ -501,8 +501,8 @@ export const NotificationCenter: React.FC = () => {
         </button>
 
         {open && (
-          <div className="fixed left-2 right-2 top-[4.25rem] w-auto max-h-[calc(100dvh-5.5rem)] flex flex-col sm:absolute sm:left-auto sm:right-0 sm:top-auto sm:mt-2 sm:w-96 sm:max-h-[78dvh] rounded-xl bg-[#100f14] border border-white/[0.1] shadow-2xl overflow-hidden z-50 animate-fadeIn">
-            <div className="shrink-0 flex items-center justify-between px-3.5 py-2.5 border-b border-white/[0.07] bg-[#14131a]">
+          <div className="fixed left-2 right-2 top-[4.25rem] w-auto max-h-[calc(100dvh-5.5rem)] flex flex-col sm:absolute sm:left-auto sm:right-0 sm:top-auto sm:mt-2 sm:w-96 sm:max-h-[78dvh] rounded-xl aod-liquid-glass-modal aod-modal-panel shadow-2xl overflow-hidden z-50">
+            <div className="shrink-0 flex items-center justify-between px-3.5 py-2.5 border-b border-white/[0.07] bg-[#14131a]/75">
               <div className="flex items-center gap-2 min-w-0">
                 <span className="font-mono text-[11px] uppercase tracking-wider text-[#f2eee9]">
                   {lang === 'ru' ? 'Уведомления' : 'Notifications'}
@@ -671,7 +671,7 @@ export const NotificationCenter: React.FC = () => {
 
       {/* Live In-App News / Reply Toast Widget */}
       {toastNotif && (
-        <div className="fixed bottom-28 sm:bottom-24 left-3 right-3 sm:left-auto sm:right-4 z-[60] w-auto sm:w-80 sm:max-w-[calc(100vw-2rem)] rounded-xl bg-[#121017] border border-[#d92638]/55 shadow-2xl p-3.5 animate-fadeIn space-y-2.5">
+        <div className="fixed bottom-28 sm:bottom-24 left-3 right-3 sm:left-auto sm:right-4 z-[60] w-auto sm:w-80 sm:max-w-[calc(100vw-2rem)] rounded-xl aod-liquid-glass-modal !border-[#d92638]/55 shadow-2xl p-3.5 aod-modal-panel space-y-2.5">
           <div className="flex items-start justify-between gap-2">
             <div className="flex-1 text-left space-y-1 min-w-0">
               <div className="flex items-center gap-1.5 text-[11px] font-mono text-[#e28593]">

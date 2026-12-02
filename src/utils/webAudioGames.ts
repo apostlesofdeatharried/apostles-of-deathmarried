@@ -7,9 +7,17 @@
  * - Caches decoded AudioBuffers in memory so replays are instantaneous.
  */
 
+import {
+  isMediaProxyPreferred,
+  setMediaProxyPreferred,
+  toProxyMediaUrl,
+} from './mediaProxy.js';
+import { fetchWithTimeout } from './logic.js';
+
 export const AUDIO_CHUNK_SIZE_BYTES = 1572864; // 1.5 MiB per request (well below Vercel 4.5 MB cap)
 export const AUDIO_REVERSE_FAST_CHUNK_BYTES = 1310720; // 1.25 MiB fast chunk for 5s reverse snippets
 export const AUDIO_MAX_DOWNLOAD_BYTES = 4 * 1024 * 1024; // 4 MiB ceiling for huge files
+const DIRECT_FETCH_FALLBACK_TIMEOUT_MS = 4500;
 
 interface CachedAudioEntry {
   raw: ArrayBuffer;
@@ -19,6 +27,7 @@ interface CachedAudioEntry {
 
 let sharedAudioCtx: AudioContext | null = null;
 const audioCache = new Map<string, CachedAudioEntry>();
+const prefetchInFlight = new Map<string, Promise<void>>();
 const MAX_CACHE_ENTRIES = 6;
 
 export interface ActiveAudioPlayback {
@@ -123,24 +132,20 @@ function decodeAudioDataCompat(ctx: AudioContext, arrayBuffer: ArrayBuffer): Pro
   });
 }
 
-/**
- * Downloads audio via sequential 1.5 MB HTTP Range chunks (capped at 4 MB for large files),
- * staying safely below Vercel's 4.5 MB Serverless payload limit.
- */
-export async function fetchAudioBufferInChunks(
-  url: string,
-  options?: {
+async function downloadChunksFromTarget(
+  targetUrl: string,
+  options: {
     signal?: AbortSignal;
     fetchImpl?: typeof fetch;
-    chunkSizeBytes?: number;
-    maxDownloadBytes?: number;
+    chunkSize: number;
+    maxBytes: number;
+    chunkTimeoutMs?: number;
   }
 ): Promise<ArrayBuffer> {
-  const safeUrl = normalizeSameOriginUrl(url);
-  const fetchFn = options?.fetchImpl || fetch;
-  const signal = options?.signal;
-  const chunkSize = Math.max(1024, options?.chunkSizeBytes || AUDIO_CHUNK_SIZE_BYTES);
-  const maxBytes = Math.max(chunkSize, options?.maxDownloadBytes || AUDIO_MAX_DOWNLOAD_BYTES);
+  const { signal, fetchImpl, chunkSize, maxBytes, chunkTimeoutMs = 15000 } = options;
+  const doFetch = fetchImpl
+    ? (input: string, init: RequestInit) => fetchImpl(input, init)
+    : (input: string, init: RequestInit) => fetchWithTimeout(input, init, chunkTimeoutMs);
 
   const chunks: Uint8Array[] = [];
   let offset = 0;
@@ -153,7 +158,7 @@ export async function fetchAudioBufferInChunks(
 
     const end = Math.min(offset + chunkSize - 1, maxBytes - 1);
     const requestedLength = end - offset + 1;
-    const response = await fetchFn(safeUrl, {
+    const response = await doFetch(targetUrl, {
       method: 'GET',
       credentials: 'same-origin',
       headers: {
@@ -215,6 +220,58 @@ export async function fetchAudioBufferInChunks(
     writeOffset += part.byteLength;
   }
   return merged.buffer;
+}
+
+/**
+ * Downloads audio via sequential 1.5 MB HTTP Range chunks (capped at 4 MB for large files),
+ * staying safely below Vercel's 4.5 MB Serverless payload limit.
+ * Automatically falls back from direct /uploads/... to /api/media-proxy/... on VPN block/stall/error.
+ */
+export async function fetchAudioBufferInChunks(
+  url: string,
+  options?: {
+    signal?: AbortSignal;
+    fetchImpl?: typeof fetch;
+    chunkSizeBytes?: number;
+    maxDownloadBytes?: number;
+  }
+): Promise<ArrayBuffer> {
+  const safeUrl = normalizeSameOriginUrl(url);
+  const proxyUrl = toProxyMediaUrl(safeUrl);
+  const signal = options?.signal;
+  const chunkSize = Math.max(1024, options?.chunkSizeBytes || AUDIO_CHUNK_SIZE_BYTES);
+  const maxBytes = Math.max(chunkSize, options?.maxDownloadBytes || AUDIO_MAX_DOWNLOAD_BYTES);
+
+  const startWithProxy = Boolean(!options?.fetchImpl && isMediaProxyPreferred() && proxyUrl);
+  const primaryUrl = startWithProxy && proxyUrl ? proxyUrl : safeUrl;
+
+  try {
+    return await downloadChunksFromTarget(primaryUrl, {
+      signal,
+      fetchImpl: options?.fetchImpl,
+      chunkSize,
+      maxBytes,
+      // Fail fast on blocked direct S3 redirects when proxy fallback is available
+      chunkTimeoutMs: !startWithProxy && proxyUrl && !options?.fetchImpl ? DIRECT_FETCH_FALLBACK_TIMEOUT_MS : 15000,
+    });
+  } catch (err: any) {
+    if (signal?.aborted || err?.name === 'AbortError') {
+      throw err;
+    }
+    if (!startWithProxy && proxyUrl && proxyUrl !== safeUrl) {
+      if (!options?.fetchImpl) {
+        setMediaProxyPreferred(true);
+      }
+      return await downloadChunksFromTarget(proxyUrl, {
+        signal,
+        fetchImpl: options?.fetchImpl,
+        chunkSize,
+        maxBytes,
+        chunkTimeoutMs: 20000,
+      });
+    }
+    throw err;
+  }
 }
 
 export interface FetchDecodeAudioOptions {
@@ -315,6 +372,70 @@ export async function fetchAndDecodeAudio(
 
   audioCache.set(safeUrl, { raw: rawBuffer, ctx, decoded });
   return decoded;
+}
+
+/**
+ * Background warmer for Reverse Track so the first chunk is already cached in memory
+ * before the user presses Play. Errors are intentionally swallowed cleanly.
+ */
+export async function prefetchAudioRawChunks(
+  url: string,
+  opts?: {
+    signal?: AbortSignal;
+    snippetStart?: number;
+    chunkSizeBytes?: number;
+    maxDownloadBytes?: number;
+    fetchImpl?: typeof fetch;
+  }
+): Promise<void> {
+  if (!url || typeof window === 'undefined') return;
+  let safeUrl: string;
+  try {
+    safeUrl = normalizeSameOriginUrl(url);
+  } catch {
+    return;
+  }
+
+  const chunkSizeBytes = Math.max(1024, opts?.chunkSizeBytes || AUDIO_REVERSE_FAST_CHUNK_BYTES);
+  const defaultMaxBytes =
+    typeof opts?.snippetStart === 'number' && opts.snippetStart > 35
+      ? chunkSizeBytes * 2
+      : chunkSizeBytes;
+  const targetMaxBytes = Math.max(chunkSizeBytes, opts?.maxDownloadBytes || defaultMaxBytes);
+
+  const existing = audioCache.get(safeUrl);
+  if (existing?.raw && existing.raw.byteLength >= targetMaxBytes) {
+    return;
+  }
+
+  const existingFlight = prefetchInFlight.get(safeUrl);
+  if (existingFlight) {
+    return existingFlight;
+  }
+
+  const promise = (async () => {
+    try {
+      const raw = await fetchAudioBufferInChunks(safeUrl, {
+        signal: opts?.signal,
+        fetchImpl: opts?.fetchImpl,
+        chunkSizeBytes,
+        maxDownloadBytes: targetMaxBytes,
+      });
+      if (audioCache.size >= MAX_CACHE_ENTRIES) {
+        const oldestKey = audioCache.keys().next().value;
+        if (oldestKey) audioCache.delete(oldestKey);
+      }
+      const prev = audioCache.get(safeUrl);
+      audioCache.set(safeUrl, { ...prev, raw });
+    } catch {
+      // Best-effort prefetch only
+    } finally {
+      prefetchInFlight.delete(safeUrl);
+    }
+  })();
+
+  prefetchInFlight.set(safeUrl, promise);
+  return promise;
 }
 
 /**

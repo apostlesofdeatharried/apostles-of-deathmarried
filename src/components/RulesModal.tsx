@@ -152,11 +152,11 @@ export const RulesModal: React.FC<RulesModalProps> = ({
       }}
     >
       <div
-        className="w-full max-w-md max-h-[85dvh] flex flex-col overflow-hidden rounded-xl border border-white/[0.12] bg-[#0e0d12] shadow-2xl"
+        className="relative w-full max-w-md max-h-[85dvh] flex flex-col overflow-hidden rounded-xl aod-liquid-glass-modal aod-modal-panel shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* 1. Fixed Header */}
-        <div className="shrink-0 flex items-center justify-between gap-3 px-4 sm:px-5 py-3.5 border-b border-white/[0.08] bg-[#131218]">
+        <div className="shrink-0 flex items-center justify-between gap-3 px-4 sm:px-5 py-3.5 border-b border-white/[0.08] bg-[#131218]/75">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-8 h-8 rounded-md bg-[#261018] border border-[#821c2c]/50 flex items-center justify-center text-[#e28593] shrink-0">
               <ShieldAlert className="w-4 h-4" />

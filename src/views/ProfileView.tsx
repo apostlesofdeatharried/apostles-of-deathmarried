@@ -5,6 +5,8 @@ import { ShopModal } from '../components/ShopModal.js';
 import { ShareCardModal } from '../components/ShareCardModal.js';
 import { BrowserNotificationsControl } from '../components/NotificationCenter.js';
 import { dispatchAchievementUnlocked } from '../components/AchievementToast.js';
+import { ProxiedImage } from '../components/ProxiedMedia.js';
+import { GothicCornerOrnaments } from '../components/GothicOrnament.js';
 import {
   calculateLevelFromXp,
   safeJson,
@@ -100,6 +102,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
 
   // History state
   const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   const [historyHidden, setHistoryHidden] = useState(false);
   const [xpTransactions, setXpTransactions] = useState<any[]>([]);
   const [gameAttempts, setGameAttempts] = useState<any[]>([]);
@@ -251,11 +254,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
     if (!profile?.nickname) return;
     if (!isOwnProfile && profile.hidden_sections?.xp_history) {
       setHistoryHidden(true);
+      setHistoryError(null);
       setXpTransactions([]);
       setGameAttempts([]);
       return;
     }
     setHistoryLoading(true);
+    setHistoryError(null);
     try {
       const res = await authFetch(`/api/profiles/${encodeURIComponent(profile.nickname)}/history`, {
         cache: 'no-store',
@@ -265,13 +270,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
         setHistoryHidden(Boolean(data.hidden));
         setXpTransactions(Array.isArray(data.xpTransactions) ? data.xpTransactions : []);
         setGameAttempts(Array.isArray(data.gameAttempts) ? data.gameAttempts : []);
+      } else {
+        setHistoryError(data?.error || (lang === 'ru' ? 'Не удалось загрузить историю.' : 'Failed to load history.'));
       }
     } catch {
-      // ignore transient error
+      setHistoryError(lang === 'ru' ? 'Ошибка сети при загрузке истории.' : 'Network error loading history.');
     } finally {
       setHistoryLoading(false);
     }
-  }, [profile?.nickname, profile?.hidden_sections?.xp_history, isOwnProfile]);
+  }, [profile?.nickname, profile?.hidden_sections?.xp_history, isOwnProfile, lang]);
 
   useEffect(() => {
     if (activeTab === 'history' && profile) {
@@ -810,10 +817,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
 
       {/* COMPACT PROFILE HERO CARD */}
       <section
-        className={`relative overflow-hidden rounded-xl border ${
+        className={`relative overflow-hidden rounded-xl border shadow-[inset_0_1px_0_rgba(255,255,255,0.08),0_18px_48px_rgba(0,0,0,0.68)] ${
           getProfileThemeStyle(profile.equipped_theme).cardClass
         }`}
       >
+        <GothicCornerOrnaments variant="silver" className="z-10 opacity-75" />
         {/* Banner */}
         <div className="aod-preview-isolate relative h-28 sm:h-36 w-full overflow-hidden border-b border-white/[0.07]">
           {renderProfileBanner(profile.equipped_banner)}
@@ -831,14 +839,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
                   profile.equipped_frame || 'border-2 border-white/20'
                 }`}
               >
-                <img
-                  src={profile.avatar_url || DEFAULT_AVATAR}
+                <ProxiedImage
+                  src={profile.avatar_url}
+                  fallbackSrc={DEFAULT_AVATAR}
                   alt={profile.display_name || profile.nickname}
                   loading="lazy"
                   className="w-full h-full object-cover"
-                  onError={(e) => {
-                    (e.currentTarget as HTMLImageElement).src = DEFAULT_AVATAR;
-                  }}
                 />
               </div>
 
@@ -918,7 +924,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
                 <button
                   type="button"
                   onClick={() => setIsShopOpen(true)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#191620] hover:bg-[#231f2d] border border-white/[0.14] text-[#f2eee9] text-xs font-mono uppercase tracking-wider transition-colors cursor-pointer"
+                  className="aod-crimson-sheen inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#191620] hover:bg-[#2a1721] border border-white/[0.14] hover:border-[#9e283b]/55 text-[#f2eee9] text-xs font-mono uppercase tracking-wider transition-colors cursor-pointer"
                 >
                   <ShoppingBag className="w-3.5 h-3.5 text-[#d4af68]" />
                   {lang === 'ru' ? 'Магазин XP' : 'XP Shop'}
@@ -996,9 +1002,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
               key={tab.id}
               type="button"
               onClick={() => setActiveTab(tab.id)}
-              className={`inline-flex items-center gap-1.5 px-2.5 lg:px-3 py-2 rounded-md font-mono text-[11px] sm:text-xs whitespace-nowrap transition-colors cursor-pointer shrink-0 ${
+              className={`relative inline-flex items-center gap-1.5 px-2.5 lg:px-3 py-2 rounded-md font-mono text-[11px] sm:text-xs whitespace-nowrap transition-colors cursor-pointer shrink-0 ${
                 isActive
-                  ? 'bg-white/[0.09] text-[#f2eee9] border border-white/[0.14]'
+                  ? 'bg-[#5a1622]/28 text-[#f2eee9] border border-[#9e283b]/55'
                   : 'text-[#8e877e] hover:text-[#ded8ce] hover:bg-white/[0.03] border border-transparent'
               }`}
             >
@@ -1009,6 +1015,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
         })}
       </nav>
 
+      <div key={activeTab} className="aod-tab-enter">
       {/* TAB 1: ОБЗОР И СТАТИСТИКА */}
       {activeTab === 'overview' && (
         <div className="space-y-4">
@@ -1683,6 +1690,17 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
               <Loader2 className="w-4 h-4 animate-spin" />
               <span>{lang === 'ru' ? 'Загрузка истории XP...' : 'Loading XP history...'}</span>
             </div>
+          ) : historyError && xpTransactions.length === 0 && gameAttempts.length === 0 ? (
+            <div className="rounded-lg border border-[#8a2a38]/50 bg-[#1a0e12] py-8 px-4 text-center space-y-3">
+              <p className="text-xs text-[#f5c6cb]">{historyError}</p>
+              <button
+                type="button"
+                onClick={fetchHistory}
+                className="px-3.5 py-1.5 rounded bg-white/[0.08] hover:bg-white/[0.15] border border-white/[0.12] font-mono text-[11px] text-[#f2eee9] cursor-pointer"
+              >
+                {lang === 'ru' ? 'Повторить' : 'Retry'}
+              </button>
+            </div>
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
               {/* XP Transactions (2/3 width) */}
@@ -2190,14 +2208,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
 
             {/* Avatar Upload Row */}
             <div className="flex items-center gap-3.5">
-              <img
-                src={editAvatar || DEFAULT_AVATAR}
+              <ProxiedImage
+                src={editAvatar}
+                fallbackSrc={DEFAULT_AVATAR}
                 alt="Avatar preview"
                 loading="lazy"
                 className="w-14 h-14 rounded-full object-cover border border-white/[0.14] bg-[#14131a] shrink-0"
-                onError={(e) => {
-                  (e.currentTarget as HTMLImageElement).src = DEFAULT_AVATAR;
-                }}
               />
               <div className="flex-1 space-y-1.5">
                 <input
@@ -2325,7 +2341,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
             <button
               type="submit"
               disabled={settingsSaving}
-              className="w-full py-2.5 rounded-md bg-[#f2eee9] hover:bg-white disabled:opacity-50 text-[#09090b] text-xs font-mono uppercase tracking-wider font-medium transition-colors flex items-center justify-center gap-2 cursor-pointer"
+              className="aod-crimson-sheen w-full py-2.5 rounded-md bg-[#f2eee9] hover:bg-white disabled:opacity-50 text-[#09090b] text-xs font-mono uppercase tracking-wider font-medium transition-colors flex items-center justify-center gap-2 cursor-pointer"
             >
               <Save className="w-3.5 h-3.5" />
               {settingsSaving
@@ -2339,6 +2355,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
           </form>
         </div>
       )}
+      </div>
     </div>
   );
 };

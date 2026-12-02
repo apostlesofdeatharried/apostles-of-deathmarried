@@ -1,13 +1,14 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useI18n } from '../context/I18nContext.js';
 import { usePlayer } from '../context/PlayerContext.js';
 import { useAuth, authFetch } from '../context/AuthContext.js';
 import { Album, Single, Track, StreamingLinks } from '../types/index.js';
-import { formatDuration, safeJson } from '../utils/logic.js';
+import { fetchWithTimeout, formatDuration, safeJson } from '../utils/logic.js';
 import { CoverArt } from '../components/CoverArt.js';
 import { ReleaseComments } from '../components/ReleaseComments.js';
 import { ShareCardModal } from '../components/ShareCardModal.js';
 import { dispatchAchievementUnlocked } from '../components/AchievementToast.js';
+import { GothicCornerOrnaments, GothicSectionDivider } from '../components/GothicOrnament.js';
 import type { ShareCardContext } from '../utils/shareCardGenerator.js';
 import {
   Play,
@@ -21,7 +22,92 @@ import {
   Search,
   Radio,
   Share2,
+  AlertCircle,
+  RotateCcw,
 } from 'lucide-react';
+
+const ARCHIVE_CACHE_TTL_MS = 60000;
+let archiveCache: { albums: Album[]; singles: Single[]; fetchedAt: number } | null = null;
+
+export function invalidateArchiveCache(): void {
+  archiveCache = null;
+}
+
+const AlbumTrackRow = React.memo<{
+  track: Track;
+  index: number;
+  isCurrent: boolean;
+  onPlay: () => void;
+  onViewLyrics: () => void;
+  playLabel: string;
+  streamLabel: string;
+  streamOnlyLabel: string;
+  lyricsLabel: string;
+}>(({ track, index, isCurrent, onPlay, onViewLyrics, playLabel, streamLabel, streamOnlyLabel, lyricsLabel }) => {
+  const hasAudio = track.has_local_audio || Boolean(track.audio_url && track.audio_url.trim().length > 0);
+
+  return (
+    <div
+      className={`py-3 px-2 sm:px-3 flex items-center justify-between gap-2 sm:gap-4 transition-colors rounded ${
+        isCurrent ? 'bg-white/[0.06]' : 'hover:bg-white/[0.02]'
+      }`}
+    >
+      <div className="flex items-center gap-2.5 sm:gap-3.5 min-w-0 flex-1">
+        <span className="font-mono text-xs text-ash/60 w-5 text-right shrink-0">
+          {track.track_number || index + 1}
+        </span>
+
+        <button
+          onClick={onPlay}
+          className={`w-9 h-9 rounded-full flex items-center justify-center border transition-all cursor-pointer shrink-0 ${
+            isCurrent
+              ? 'bg-bone text-black border-bone'
+              : hasAudio
+                ? 'border-white/20 text-bone hover:border-white/50 hover:bg-white/10'
+                : 'border-white/10 text-ash/60 hover:border-white/30 hover:text-bone'
+          }`}
+          title={hasAudio ? playLabel : streamLabel}
+          aria-label={hasAudio ? `${playLabel}: ${track.title}` : `${streamLabel}: ${track.title}`}
+        >
+          {hasAudio ? (
+            <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+          ) : (
+            <Radio className="w-3.5 h-3.5" />
+          )}
+        </button>
+
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <span className={`text-sm font-medium truncate ${isCurrent ? 'text-white' : 'text-bone'}`}>
+              {track.title}
+            </span>
+            {!hasAudio && (
+              <span className="hidden sm:inline-block font-mono text-[9px] uppercase px-1.5 py-0.2 rounded border border-white/10 text-ash/60 shrink-0">
+                {streamOnlyLabel}
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+        {track.lyrics && (
+          <button
+            onClick={onViewLyrics}
+            className="font-mono text-[10px] uppercase text-ash hover:text-white px-2.5 py-1.5 rounded border border-white/[0.08] hover:border-white/20 transition-colors cursor-pointer"
+          >
+            {lyricsLabel}
+          </button>
+        )}
+        <span className="font-mono text-xs text-ash/70 tabular-nums">
+          {formatDuration(track.duration_seconds)}
+        </span>
+      </div>
+    </div>
+  );
+});
+
+AlbumTrackRow.displayName = 'AlbumTrackRow';
 
 export const StreamingBadges: React.FC<{ links?: StreamingLinks; compact?: boolean; titleLabel?: string }> = ({ links, compact, titleLabel }) => {
   if (!links) return null;
@@ -88,14 +174,15 @@ export const ArchiveView: React.FC = () => {
   const { user, refresh } = useAuth();
   const lyricsEventTrackedRef = useRef<Set<string>>(new Set());
 
-  const [albums, setAlbums] = useState<Album[]>([]);
-  const [singles, setSingles] = useState<Single[]>([]);
+  const [albums, setAlbums] = useState<Album[]>(() => archiveCache?.albums || []);
+  const [singles, setSingles] = useState<Single[]>(() => archiveCache?.singles || []);
   const [selectedAlbum, setSelectedAlbum] = useState<Album | null>(null);
   const [selectedSingle, setSelectedSingle] = useState<Single | null>(null);
   const [selectedLyricsTrack, setSelectedLyricsTrack] = useState<Track | null>(null);
   const [filterType, setFilterType] = useState<'all' | 'albums' | 'eps' | 'singles'>('all');
   const [searchQuery, setSearchQuery] = useState('');
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !(archiveCache && Date.now() - archiveCache.fetchedAt < ARCHIVE_CACHE_TTL_MS));
+  const [archiveError, setArchiveError] = useState<string | null>(null);
 
   // New Album modal state for admin
   const [newAlbumModal, setNewAlbumModal] = useState(false);
@@ -106,6 +193,7 @@ export const ArchiveView: React.FC = () => {
   const [newAlbumDesc, setNewAlbumDesc] = useState('');
   const [newAlbumSource, setNewAlbumSource] = useState('https://music.apple.com/us/artist/deathmarried/1769850125');
   const [newAlbumError, setNewAlbumError] = useState<string | null>(null);
+  const [creatingAlbum, setCreatingAlbum] = useState(false);
 
   const [streamingToast, setStreamingToast] = useState<{
     title: string;
@@ -116,26 +204,44 @@ export const ArchiveView: React.FC = () => {
   const [selectedLyricIndices, setSelectedLyricIndices] = useState<number[]>([]);
   const [shareContext, setShareContext] = useState<ShareCardContext | null>(null);
 
-  const fetchArchive = async () => {
+  const fetchArchive = useCallback(async (force = false) => {
+    if (!force && archiveCache && Date.now() - archiveCache.fetchedAt < ARCHIVE_CACHE_TTL_MS) {
+      setAlbums(archiveCache.albums);
+      setSingles(archiveCache.singles);
+      setArchiveError(null);
+      setLoading(false);
+      return;
+    }
+    setLoading((prev) => prev || !archiveCache);
+    setArchiveError(null);
     try {
       const [resAlb, resSng] = await Promise.all([
-        fetch('/api/archive/albums', { cache: 'no-store' }),
-        fetch('/api/archive/singles', { cache: 'no-store' }),
+        fetchWithTimeout('/api/archive/albums', { cache: 'no-store' }),
+        fetchWithTimeout('/api/archive/singles', { cache: 'no-store' }),
       ]);
-      const dataAlb = await safeJson(resAlb, { albums: [] });
-      const dataSng = await safeJson(resSng, { singles: [] });
-      setAlbums(dataAlb.albums || []);
-      setSingles(dataSng.singles || []);
-    } catch (e) {
+      if (!resAlb.ok || !resSng.ok) {
+        throw new Error('Failed to load discography');
+      }
+      const dataAlb = await safeJson<{ albums?: Album[] }>(resAlb, { albums: [] });
+      const dataSng = await safeJson<{ singles?: Single[] }>(resSng, { singles: [] });
+      const nextAlbums = dataAlb.albums || [];
+      const nextSingles = dataSng.singles || [];
+      archiveCache = { albums: nextAlbums, singles: nextSingles, fetchedAt: Date.now() };
+      setAlbums(nextAlbums);
+      setSingles(nextSingles);
+    } catch (e: any) {
       console.error('Failed to load archive', e);
+      if (!archiveCache) {
+        setArchiveError(e?.message || (lang === 'ru' ? 'Не удалось загрузить дискографию.' : 'Failed to load archive.'));
+      }
     } finally {
       setLoading(false);
     }
-  };
+  }, [lang]);
 
   useEffect(() => {
-    fetchArchive();
-  }, []);
+    fetchArchive(false);
+  }, [fetchArchive]);
 
   // Reset selected lyric lines whenever active lyrics target changes
   useEffect(() => {
@@ -396,8 +502,9 @@ export const ArchiveView: React.FC = () => {
 
   const handleCreateAlbum = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newAlbumTitle.trim()) return;
+    if (!newAlbumTitle.trim() || creatingAlbum) return;
     setNewAlbumError(null);
+    setCreatingAlbum(true);
     try {
       const yr = parseInt(newAlbumYear, 10) || new Date().getFullYear();
       const res = await authFetch('/api/archive/albums', {
@@ -414,16 +521,19 @@ export const ArchiveView: React.FC = () => {
       });
       const data = await safeJson(res, {});
       if (res.ok) {
+        invalidateArchiveCache();
         setNewAlbumModal(false);
         setNewAlbumTitle('');
         setNewAlbumDate('');
         setNewAlbumDesc('');
-        fetchArchive();
+        await fetchArchive(true);
       } else {
         setNewAlbumError(data.error || 'Failed to create release');
       }
     } catch (e: any) {
       setNewAlbumError(e.message || 'Connection error');
+    } finally {
+      setCreatingAlbum(false);
     }
   };
 
@@ -451,6 +561,7 @@ export const ArchiveView: React.FC = () => {
         <p className="font-sans text-sm sm:text-base text-ash/90 leading-relaxed font-normal">
           {t('archiveSubtitle')}
         </p>
+        <GothicSectionDivider variant="crimson" className="max-w-xs mx-auto pt-2" />
       </div>
 
       {/* SELECTED ALBUM VIEW */}
@@ -458,14 +569,15 @@ export const ArchiveView: React.FC = () => {
         <div className="space-y-8 animate-fadeIn">
           <button
             onClick={() => setSelectedAlbum(null)}
-            className="flex items-center gap-2 font-mono text-[11px] tracking-wider uppercase text-ash hover:text-ivory transition-colors py-1.5 px-3 rounded border border-white/[0.08] bg-[#100f13] cursor-pointer"
+            className="flex items-center gap-2 font-mono text-[11px] tracking-wider uppercase text-ash hover:text-ivory transition-colors py-1.5 px-3 rounded border border-white/[0.08] bg-[#100f13] hover:border-[#821c2c]/50 cursor-pointer"
           >
             <ChevronLeft className="w-3.5 h-3.5" />
             {t('backToDiscography')}
           </button>
 
           {/* Album Overview Hero */}
-          <div className="flex flex-col md:flex-row items-center md:items-start gap-8 bg-[#100f13] border border-white/[0.08] p-6 sm:p-8 rounded-lg shadow-2xl">
+          <div className="relative flex flex-col md:flex-row items-center md:items-start gap-8 aod-liquid-glass-card border border-white/[0.1] p-6 sm:p-8 rounded-xl overflow-hidden">
+            <GothicCornerOrnaments variant="crimson" />
             <CoverArt
               title={selectedAlbum.title}
               coverUrl={selectedAlbum.cover_url}
@@ -521,7 +633,7 @@ export const ArchiveView: React.FC = () => {
               <div className="pt-2 flex flex-wrap items-center justify-center md:justify-start gap-3">
                 <button
                   onClick={() => handlePlayAlbum(selectedAlbum)}
-                  className="inline-flex items-center gap-2 font-mono text-[11px] tracking-[0.18em] uppercase px-6 py-2.5 bg-white/[0.08] hover:bg-white/[0.14] text-ivory border border-white/[0.16] rounded transition-all cursor-pointer"
+                  className="aod-crimson-sheen inline-flex items-center gap-2 font-mono text-[11px] tracking-[0.18em] uppercase px-6 py-2.5 bg-[#5a1622]/85 hover:bg-[#721b2b] text-ivory border border-[#a82b3e]/75 rounded-lg transition-all cursor-pointer"
                 >
                   <Play className="w-3.5 h-3.5 fill-current" />
                   {t('playAll')}
@@ -544,70 +656,20 @@ export const ArchiveView: React.FC = () => {
 
             <div className="divide-y divide-white/[0.04]">
               {selectedAlbum.tracks && selectedAlbum.tracks.length > 0 ? (
-                selectedAlbum.tracks.map((trk, idx) => {
-                  const isCur = currentTrack?.id === trk.id;
-                  const hasAudio = trk.has_local_audio || Boolean(trk.audio_url && trk.audio_url.trim().length > 0);
-
-                  return (
-                    <div
-                      key={trk.id}
-                      className={`py-3.5 px-3 flex items-center justify-between gap-4 transition-colors rounded ${
-                        isCur ? 'bg-white/[0.06]' : 'hover:bg-white/[0.02]'
-                      }`}
-                    >
-                      <div className="flex items-center gap-3.5 min-w-0 flex-1">
-                        <span className="font-mono text-xs text-ash/60 w-5 text-right shrink-0">
-                          {trk.track_number || idx + 1}
-                        </span>
-
-                        <button
-                          onClick={() => handlePlayTrack(trk, selectedAlbum)}
-                          className={`w-8 h-8 rounded-full flex items-center justify-center border transition-all cursor-pointer shrink-0 ${
-                            isCur
-                              ? 'bg-bone text-black border-bone'
-                              : hasAudio
-                              ? 'border-white/20 text-bone hover:border-white/50 hover:bg-white/10'
-                              : 'border-white/10 text-ash/60 hover:border-white/30 hover:text-bone'
-                          }`}
-                          title={hasAudio ? t('playTrack') : t('streamTrack')}
-                        >
-                          {hasAudio ? (
-                            <Play className="w-3 h-3 fill-current ml-0.5" />
-                          ) : (
-                            <Radio className="w-3 h-3" />
-                          )}
-                        </button>
-
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-2">
-                            <span className={`text-sm font-medium truncate ${isCur ? 'text-white' : 'text-bone'}`}>
-                              {trk.title}
-                            </span>
-                            {!hasAudio && (
-                              <span className="font-mono text-[9px] uppercase px-1.5 py-0.2 rounded border border-white/10 text-ash/60 shrink-0">
-                                {t('playerStreamOnly')}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-3 shrink-0">
-                        {trk.lyrics && (
-                          <button
-                            onClick={() => setSelectedLyricsTrack(trk)}
-                            className="font-mono text-[10px] uppercase text-ash hover:text-white px-2 py-1 rounded border border-white/[0.08] hover:border-white/20 transition-colors cursor-pointer"
-                          >
-                            {t('viewLyrics')}
-                          </button>
-                        )}
-                        <span className="font-mono text-xs text-ash/70">
-                          {formatDuration(trk.duration_seconds)}
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })
+                selectedAlbum.tracks.map((trk, idx) => (
+                  <AlbumTrackRow
+                    key={trk.id}
+                    track={trk}
+                    index={idx}
+                    isCurrent={currentTrack?.id === trk.id}
+                    onPlay={() => handlePlayTrack(trk, selectedAlbum)}
+                    onViewLyrics={() => setSelectedLyricsTrack(trk)}
+                    playLabel={t('playTrack')}
+                    streamLabel={t('streamTrack')}
+                    streamOnlyLabel={t('playerStreamOnly')}
+                    lyricsLabel={t('viewLyrics')}
+                  />
+                ))
               ) : (
                 <div className="text-center py-8 font-mono text-xs text-ash/60">
                   {t('noReleasesFound')}
@@ -622,6 +684,24 @@ export const ArchiveView: React.FC = () => {
       ) : (
         /* MAIN ARCHIVE GRID */
         <div className="space-y-12">
+          {/* Archive Error Banner with Retry */}
+          {archiveError && (
+            <div className="p-4 rounded-lg bg-[#240b10] border border-[#721b2b]/60 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-[#f2b8c0]">
+              <span className="flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 text-[#e8909c]" />
+                <span>{archiveError}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => fetchArchive(true)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded bg-white/[0.1] hover:bg-white/[0.18] text-white font-mono text-[11px] uppercase tracking-wider cursor-pointer shrink-0"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>{lang === 'ru' ? 'Повторить' : 'Retry'}</span>
+              </button>
+            </div>
+          )}
+
           {/* Controls Bar */}
           <div className="flex flex-col sm:flex-row items-center justify-between gap-4 pb-4 border-b border-white/[0.08]">
             <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto">
@@ -634,7 +714,7 @@ export const ArchiveView: React.FC = () => {
                 <button
                   key={tab.id}
                   onClick={() => setFilterType(tab.id as any)}
-                  className={`font-mono text-[10px] uppercase tracking-wider px-3 py-1.5 rounded transition-all cursor-pointer ${
+                  className={`font-mono text-[10px] uppercase tracking-wider px-3 py-2 min-h-[38px] rounded transition-all cursor-pointer ${
                     filterType === tab.id
                       ? 'bg-white/[0.12] text-white border border-white/20 font-semibold'
                       : 'text-ash hover:text-white border border-transparent'
@@ -653,7 +733,7 @@ export const ArchiveView: React.FC = () => {
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder={t('searchArchive')}
-                  className="w-full pl-8 pr-3 py-1.5 bg-[#121116] border border-white/[0.08] rounded text-xs text-bone placeholder-ash/50 focus:outline-none focus:border-white/20 font-sans"
+                  className="w-full pl-8 pr-3 py-2 bg-[#121116] border border-white/[0.08] rounded text-xs text-bone placeholder-ash/50 focus:outline-none focus:border-white/20 font-sans"
                 />
               </div>
 
@@ -663,7 +743,7 @@ export const ArchiveView: React.FC = () => {
                     setNewAlbumError(null);
                     setNewAlbumModal(true);
                   }}
-                  className="flex items-center gap-1.5 font-mono text-[10px] tracking-wider uppercase px-3 py-1.5 rounded border border-white/[0.12] hover:border-white/30 text-bone hover:text-white transition-colors shrink-0 cursor-pointer"
+                  className="flex items-center gap-1.5 font-mono text-[10px] tracking-wider uppercase px-3 py-2 min-h-[38px] rounded border border-white/[0.12] hover:border-white/30 text-bone hover:text-white transition-colors shrink-0 cursor-pointer"
                 >
                   <Plus className="w-3 h-3" />
                   <span>{t('newReleaseBtn')}</span>
@@ -671,6 +751,14 @@ export const ArchiveView: React.FC = () => {
               )}
             </div>
           </div>
+
+          {loading && albums.length === 0 && singles.length === 0 && !archiveError && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6 animate-pulse">
+              {[0, 1, 2].map((i) => (
+                <div key={i} className="h-80 rounded-lg border border-white/[0.06] bg-[#100f13]" />
+              ))}
+            </div>
+          )}
 
           {/* Section: Studio Albums */}
           {(filterType === 'all' || filterType === 'albums') && filteredStudioAlbums.length > 0 && (
@@ -687,7 +775,7 @@ export const ArchiveView: React.FC = () => {
                   <div
                     key={album.id}
                     onClick={() => setSelectedAlbum(album)}
-                    className="group bg-[#100f13] border border-white/[0.06] hover:border-white/20 rounded-lg overflow-hidden transition-all duration-300 shadow-xl cursor-pointer flex flex-col"
+                    className="group aod-gothic-card aod-crimson-sheen border border-white/[0.07] hover:border-[#9e283b]/55 rounded-xl overflow-hidden cursor-pointer flex flex-col"
                   >
                     <div className="relative aspect-square overflow-hidden bg-black">
                       <CoverArt
@@ -753,7 +841,7 @@ export const ArchiveView: React.FC = () => {
                   <div
                     key={ep.id}
                     onClick={() => setSelectedAlbum(ep)}
-                    className="group bg-[#100f13] border border-white/[0.06] hover:border-white/20 rounded-lg overflow-hidden transition-all duration-300 shadow-xl cursor-pointer flex flex-col"
+                    className="group aod-gothic-card aod-crimson-sheen border border-white/[0.07] hover:border-[#9e283b]/55 rounded-xl overflow-hidden cursor-pointer flex flex-col"
                   >
                     <div className="relative aspect-square overflow-hidden bg-black">
                       <CoverArt
@@ -823,7 +911,7 @@ export const ArchiveView: React.FC = () => {
                     <div
                       key={single.id}
                       onClick={() => setSelectedSingle(single)}
-                      className="bg-[#100f13] border border-white/[0.06] hover:border-white/20 rounded-lg p-3.5 transition-all group flex flex-col justify-between gap-3 cursor-pointer"
+                      className="aod-gothic-card aod-crimson-sheen border border-white/[0.07] hover:border-[#9e283b]/55 rounded-xl p-3.5 group flex flex-col justify-between gap-3 cursor-pointer"
                     >
                       <div className="flex items-center gap-3.5">
                         <CoverArt
@@ -882,7 +970,7 @@ export const ArchiveView: React.FC = () => {
           aria-modal="true"
           aria-label={selectedSingle.title}
         >
-          <div className="relative w-full max-w-lg bg-[#100f13] border border-white/[0.12] rounded-lg p-5 sm:p-8 max-h-[90dvh] overflow-y-auto space-y-6 shadow-2xl">
+          <div className="relative w-full max-w-lg aod-liquid-glass-modal aod-modal-panel border border-white/[0.12] rounded-xl p-5 sm:p-8 max-h-[90dvh] overflow-y-auto space-y-6">
             <button
               onClick={() => setSelectedSingle(null)}
               className="absolute top-4 right-4 text-ash hover:text-white cursor-pointer p-1"
@@ -977,7 +1065,7 @@ export const ArchiveView: React.FC = () => {
           aria-modal="true"
           aria-label={selectedLyricsTrack.title}
         >
-          <div className="relative w-full max-w-lg bg-[#100f13] border border-white/[0.1] rounded-lg p-5 sm:p-8 max-h-[88dvh] overflow-y-auto space-y-6">
+          <div className="relative w-full max-w-lg aod-liquid-glass-modal aod-modal-panel border border-white/[0.12] rounded-xl p-5 sm:p-8 max-h-[88dvh] overflow-y-auto space-y-6">
             <button
               onClick={() => setSelectedLyricsTrack(null)}
               className="absolute top-4 right-4 text-ash hover:text-white cursor-pointer"
@@ -1022,7 +1110,7 @@ export const ArchiveView: React.FC = () => {
           aria-modal="true"
           aria-label={t('newAlbumBtn')}
         >
-          <div className="relative w-full max-w-md max-h-[90dvh] overflow-y-auto bg-[#100f13] border border-white/[0.1] rounded-lg p-5 sm:p-6 space-y-4">
+          <div className="relative w-full max-w-md max-h-[90dvh] overflow-y-auto aod-liquid-glass-modal aod-modal-panel border border-white/[0.12] rounded-xl p-5 sm:p-6 space-y-4">
             <button
               onClick={() => setNewAlbumModal(false)}
               className="absolute top-4 right-4 text-ash hover:text-white cursor-pointer"
@@ -1104,9 +1192,10 @@ export const ArchiveView: React.FC = () => {
               </div>
               <button
                 type="submit"
-                className="w-full py-2.5 font-mono text-xs tracking-wider uppercase bg-white/[0.1] hover:bg-white/[0.2] text-white rounded transition-colors cursor-pointer"
+                disabled={creatingAlbum}
+                className="w-full py-2.5 min-h-[42px] font-mono text-xs tracking-wider uppercase bg-white/[0.1] hover:bg-white/[0.2] disabled:opacity-50 text-white rounded transition-colors cursor-pointer"
               >
-                {t('saveBtn')}
+                {creatingAlbum ? (lang === 'ru' ? 'Сохранение...' : 'Saving...') : t('saveBtn')}
               </button>
             </form>
           </div>
@@ -1121,7 +1210,7 @@ export const ArchiveView: React.FC = () => {
           aria-modal="true"
           aria-label={streamingToast.title}
         >
-          <div className="bg-[#121116] border border-white/[0.12] rounded-lg max-w-md w-full max-h-[90dvh] overflow-y-auto p-5 sm:p-6 space-y-4 shadow-2xl relative">
+          <div className="aod-liquid-glass-modal aod-modal-panel border border-white/[0.12] rounded-xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-5 sm:p-6 space-y-4 relative">
             <button
               onClick={() => setStreamingToast(null)}
               className="absolute top-4 right-4 text-ash hover:text-white p-1 cursor-pointer"

@@ -288,6 +288,148 @@ export async function s3GetObject(
   }
 }
 
+export const MAX_MEDIA_PROXY_CHUNK_BYTES = 1572864; // 1.5 MiB (< 4.5 MB Vercel Serverless limit)
+
+export interface S3MediaRangeResult {
+  status: number;
+  notFound?: boolean;
+  body: Buffer;
+  contentType: string;
+  contentRange?: string | null;
+  contentLength: number;
+  etag?: string | null;
+}
+
+function isRangeNotSatisfiableS3Error(err: any): boolean {
+  const status = err?.$metadata?.httpStatusCode;
+  const code = String(err?.name || err?.Code || err?.code || '');
+  return status === 416 || code === 'InvalidRange';
+}
+
+export function clampHttpByteRange(
+  rawRangeHeader?: string | null,
+  maxBytes = MAX_MEDIA_PROXY_CHUNK_BYTES
+): string | undefined {
+  if (typeof rawRangeHeader !== 'string') return undefined;
+  const trimmed = rawRangeHeader.trim();
+  if (!trimmed) return undefined;
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(trimmed);
+  if (!match) return undefined;
+
+  const hasStart = match[1] !== '';
+  const hasEnd = match[2] !== '';
+  if (!hasStart && !hasEnd) return undefined;
+
+  if (!hasStart && hasEnd) {
+    const suffix = parseInt(match[2], 10);
+    if (!Number.isFinite(suffix) || suffix <= 0) return undefined;
+    return `bytes=-${Math.min(suffix, maxBytes)}`;
+  }
+
+  const start = parseInt(match[1], 10);
+  if (!Number.isFinite(start) || start < 0) return undefined;
+  if (!hasEnd) {
+    return `bytes=${start}-${start + maxBytes - 1}`;
+  }
+  const requestedEnd = parseInt(match[2], 10);
+  if (!Number.isFinite(requestedEnd) || requestedEnd < start) {
+    return undefined;
+  }
+  const boundedEnd = Math.min(requestedEnd, start + maxBytes - 1);
+  return `bytes=${start}-${boundedEnd}`;
+}
+
+export async function s3GetMediaObjectRange(
+  key: string,
+  rawRangeHeader?: string | null,
+  timeoutMs = 20000
+): Promise<S3MediaRangeResult> {
+  const cfg = getS3Config();
+  if (!cfg.configured) {
+    return { status: 404, notFound: true, body: Buffer.alloc(0), contentType: 'application/octet-stream', contentLength: 0 };
+  }
+
+  const guessedType = guessMediaContentType(key, 'application/octet-stream');
+  const isStreamable = guessedType.startsWith('audio/') || guessedType.startsWith('video/');
+  const hasExplicitRange = typeof rawRangeHeader === 'string' && rawRangeHeader.trim().length > 0;
+
+  let effectiveRange = clampHttpByteRange(rawRangeHeader);
+  if (hasExplicitRange && !effectiveRange) {
+    return {
+      status: 416,
+      body: Buffer.alloc(0),
+      contentType: guessedType,
+      contentLength: 0,
+    };
+  }
+  if (!effectiveRange && isStreamable) {
+    effectiveRange = `bytes=0-${MAX_MEDIA_PROXY_CHUNK_BYTES - 1}`;
+  }
+
+  const cmd = new GetObjectCommand({
+    Bucket: cfg.bucket,
+    Key: key,
+    ...(effectiveRange ? { Range: effectiveRange } : {}),
+  });
+
+  try {
+    const res = await sendS3Command<any>(cmd, AbortSignal.timeout(timeoutMs));
+    const buffer = await bodyToBuffer(res?.Body);
+    const s3Status = Number(res?.$metadata?.httpStatusCode || (res?.ContentRange ? 206 : 200));
+    const resType =
+      typeof res?.ContentType === 'string' && res.ContentType && res.ContentType !== 'application/octet-stream'
+        ? res.ContentType
+        : guessedType;
+    const contentRange = typeof res?.ContentRange === 'string' ? res.ContentRange : null;
+
+    // If the browser didn't send Range on a tiny audio file and S3 returned the entire file inside the first chunk,
+    // reply 200 when complete or 206 when partial.
+    let finalStatus = s3Status;
+    let finalContentRange = contentRange;
+    if (!hasExplicitRange && contentRange) {
+      const m = /^bytes 0-(\d+)\/(\d+)$/i.exec(contentRange);
+      if (m) {
+        const end = parseInt(m[1], 10);
+        const total = parseInt(m[2], 10);
+        if (total > 0 && end + 1 >= total) {
+          finalStatus = 200;
+          finalContentRange = null;
+        } else {
+          finalStatus = 206;
+        }
+      }
+    }
+
+    return {
+      status: finalStatus,
+      body: buffer,
+      contentType: resType,
+      contentRange: finalContentRange,
+      contentLength: buffer.length,
+      etag: typeof res?.ETag === 'string' ? res.ETag.trim() : null,
+    };
+  } catch (err: any) {
+    if (isRangeNotSatisfiableS3Error(err)) {
+      return {
+        status: 416,
+        body: Buffer.alloc(0),
+        contentType: guessedType,
+        contentLength: 0,
+      };
+    }
+    if (isNotFoundS3Error(err)) {
+      return {
+        status: 404,
+        notFound: true,
+        body: Buffer.alloc(0),
+        contentType: guessedType,
+        contentLength: 0,
+      };
+    }
+    throw err;
+  }
+}
+
 export async function s3HeadObject(
   key: string,
   timeoutMs = 10000

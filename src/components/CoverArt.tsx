@@ -1,4 +1,10 @@
 import React, { useState, useEffect } from 'react';
+import {
+  MEDIA_PROXY_CHANGED_EVENT,
+  resolvePreferredMediaUrl,
+  setMediaProxyPreferred,
+  toProxyMediaUrl,
+} from '../utils/mediaProxy.js';
 
 interface CoverArtProps {
   title: string;
@@ -10,7 +16,7 @@ interface CoverArtProps {
   hideBottomMeta?: boolean;
 }
 
-export const CoverArt: React.FC<CoverArtProps> = ({
+export const CoverArt: React.FC<CoverArtProps> = React.memo(({
   title,
   coverUrl,
   format,
@@ -18,30 +24,62 @@ export const CoverArt: React.FC<CoverArtProps> = ({
   className = '',
   hideBottomMeta = false,
 }) => {
+  const rawUrl = (coverUrl || '').trim();
+  const [resolvedUrl, setResolvedUrl] = useState<string>(() => resolvePreferredMediaUrl(rawUrl));
+  const [triedProxy, setTriedProxy] = useState<boolean>(() =>
+    resolvePreferredMediaUrl(rawUrl).includes('/api/media-proxy/')
+  );
   const [imgError, setImgError] = useState(false);
 
   useEffect(() => {
+    const preferred = resolvePreferredMediaUrl(rawUrl);
+    setResolvedUrl(preferred);
+    setTriedProxy(preferred.includes('/api/media-proxy/'));
     setImgError(false);
-  }, [coverUrl]);
+  }, [rawUrl]);
+
+  useEffect(() => {
+    if (!rawUrl) return;
+    const onProxyChanged = () => {
+      const proxyUrl = toProxyMediaUrl(rawUrl);
+      if (proxyUrl && !triedProxy && !imgError) {
+        setResolvedUrl(proxyUrl);
+        setTriedProxy(true);
+      }
+    };
+    window.addEventListener(MEDIA_PROXY_CHANGED_EVENT, onProxyChanged);
+    return () => window.removeEventListener(MEDIA_PROXY_CHANGED_EVENT, onProxyChanged);
+  }, [rawUrl, triedProxy, imgError]);
 
   const hasValidArtwork = Boolean(
-    coverUrl &&
-    coverUrl.trim().length > 0 &&
-    !coverUrl.includes('photo_2026-09-21') &&
-    !coverUrl.includes('8c854c0f') &&
+    rawUrl.length > 0 &&
+    !rawUrl.includes('photo_2026-09-21') &&
+    !rawUrl.includes('8c854c0f') &&
     !imgError
   );
 
   // If real cover is available, render the artwork
-  if (hasValidArtwork && coverUrl) {
+  if (hasValidArtwork && resolvedUrl) {
     return (
       <div className={`relative overflow-hidden bg-black/60 select-none border border-white/[0.08] ${className}`}>
         <img
-          src={coverUrl}
+          src={resolvedUrl}
           alt={title}
           loading="lazy"
+          decoding="async"
           referrerPolicy="no-referrer"
-          onError={() => setImgError(true)}
+          onError={() => {
+            if (!triedProxy) {
+              const proxyUrl = toProxyMediaUrl(rawUrl);
+              if (proxyUrl && proxyUrl !== resolvedUrl) {
+                setMediaProxyPreferred(true);
+                setTriedProxy(true);
+                setResolvedUrl(proxyUrl);
+                return;
+              }
+            }
+            setImgError(true);
+          }}
           className="w-full h-full object-cover select-none transition-transform duration-700 hover:scale-105"
         />
         <div className="absolute inset-0 ring-1 ring-inset ring-white/10 pointer-events-none" />
@@ -104,5 +142,6 @@ export const CoverArt: React.FC<CoverArtProps> = ({
       <div className="absolute inset-0 ring-1 ring-inset ring-white/[0.06] pointer-events-none" />
     </div>
   );
-};
+});
 
+CoverArt.displayName = 'CoverArt';

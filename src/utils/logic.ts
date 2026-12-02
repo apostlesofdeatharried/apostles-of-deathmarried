@@ -892,3 +892,56 @@ export function buildCustomShieldValue(spec: Partial<CustomShieldStyle>): string
   return `cshield:${JSON.stringify(payload)}`;
 }
 
+export interface FetchWithTimeoutInit extends RequestInit {
+  timeoutMs?: number;
+}
+
+/**
+ * Wraps fetch with an AbortController timeout while preserving any caller-supplied AbortSignal.
+ */
+export async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: FetchWithTimeoutInit = {},
+  defaultTimeoutMs: number = 15000
+): Promise<Response> {
+  const { timeoutMs, signal: externalSignal, ...restInit } = init;
+  const effectiveTimeout =
+    typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : defaultTimeoutMs;
+
+  if (externalSignal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onExternalAbort = () => {
+    controller.abort((externalSignal as any)?.reason);
+  };
+
+  if (externalSignal) {
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  const timerId =
+    effectiveTimeout > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, effectiveTimeout)
+      : null;
+
+  try {
+    return await fetch(input, { ...restInit, signal: controller.signal });
+  } catch (err: any) {
+    if (timedOut && err?.name === 'AbortError') {
+      throw new Error('Превышено время ожидания ответа сервера. Проверьте соединение и повторите попытку.');
+    }
+    throw err;
+  } finally {
+    if (timerId !== null) clearTimeout(timerId);
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+  }
+}

@@ -168,6 +168,8 @@ process.env.APOSTLES_DB_PATH = tmpDbPath;
 process.env.SESSION_SECRET = 'test_session_secret_apostles_2026';
 
 import { fetchAudioBufferInChunks, AUDIO_CHUNK_SIZE_BYTES, AUDIO_MAX_DOWNLOAD_BYTES } from '../src/utils/webAudioGames.js';
+import { parseAndValidateQuizQuestion, shuffleQuizQuestionOptions } from './dailyGames.js';
+import { generateDiscographyQuizQuestions } from './quizGenerator.js';
 
 let server: http.Server;
 let baseUrl = '';
@@ -570,7 +572,30 @@ describe('All 5 mini-games HTTP flow (tracks + singles, FK safety) and chunked R
         postPath: '/api/games/quiz/submit',
         buildBody: (d) => {
           const answers: Record<string, number> = {};
-          for (const q of d.questions) answers[q.id] = 0;
+          const quizSecret = `daily-games:${(process.env.SESSION_SECRET || '').trim()}`;
+          const customRaw = dbMod.db
+            .prepare('SELECT id, question_ru, question_en, options_json, correct_index, explanation_ru, explanation_en, difficulty, is_active FROM quiz_questions WHERE is_active = 1')
+            .all() as any[];
+          const albums = dbMod.db
+            .prepare('SELECT id, title, release_year, release_date, format_type, track_count FROM albums')
+            .all() as any[];
+          const tracks = dbMod.db
+            .prepare('SELECT id, album_id, single_id, title, track_number, duration_seconds, lyrics FROM tracks')
+            .all() as any[];
+          const singles = dbMod.db
+            .prepare('SELECT id, title, release_year, release_date, duration_seconds, lyrics FROM singles')
+            .all() as any[];
+          const generatedRaw = generateDiscographyQuizQuestions({ albums, tracks, singles, secret: quizSecret });
+          const rawPool = [...customRaw, ...generatedRaw];
+          for (const q of d.questions) {
+            const raw = rawPool.find((item) => item.id === q.id);
+            const valid = raw ? parseAndValidateQuizQuestion(raw) : null;
+            if (valid) {
+              answers[q.id] = shuffleQuizQuestionOptions(valid, d.challenge_date, quizSecret).correct_index;
+            } else {
+              answers[q.id] = 0;
+            }
+          }
           return { answers, challenge_date: d.challenge_date };
         },
       },

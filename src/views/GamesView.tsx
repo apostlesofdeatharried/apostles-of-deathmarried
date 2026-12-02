@@ -6,12 +6,16 @@ import { ShopModal } from '../components/ShopModal.js';
 import { ShareCardModal } from '../components/ShareCardModal.js';
 import type { ShareCardContext } from '../utils/shareCardGenerator.js';
 import { dispatchAchievementUnlocked } from '../components/AchievementToast.js';
-import { safeJson, getStreakBonusPercent, getMoscow12hCycle } from '../utils/logic.js';
+import { fetchWithTimeout, safeJson, getStreakBonusPercent, getMoscow12hCycle } from '../utils/logic.js';
 import { formatHandle, renderEquippedBadge, renderEquippedTitle } from '../utils/cosmetics.js';
+import { attachAudioProxyFallback, resolvePreferredMediaUrl } from '../utils/mediaProxy.js';
+import { ProxiedImage } from '../components/ProxiedMedia.js';
+import { GothicCornerOrnaments, GothicSectionDivider } from '../components/GothicOrnament.js';
 import {
   unlockAudioContextWithResume,
   closeWebAudioContext,
   fetchAndDecodeAudio,
+  prefetchAudioRawChunks,
   playReversedSnippet,
   type ActiveAudioPlayback,
 } from '../utils/webAudioGames.js';
@@ -283,6 +287,8 @@ export const GamesView: React.FC = () => {
 
   const snippetAudioRef = useRef<HTMLAudioElement | null>(null);
   const snippetTimerRef = useRef<number | null>(null);
+  const snippetProxyCleanupRef = useRef<(() => void) | null>(null);
+  const snippetWantPlayRef = useRef<boolean>(false);
   const snippetBoundsRef = useRef<{ start: number; duration: number }>({ start: 0, duration: 5 });
 
   // -------------------------------------------------------------------------
@@ -364,6 +370,8 @@ export const GamesView: React.FC = () => {
 
   const speedAudioRef = useRef<HTMLAudioElement | null>(null);
   const speedTimerRef = useRef<number | null>(null);
+  const speedProxyCleanupRef = useRef<(() => void) | null>(null);
+  const speedWantPlayRef = useRef<boolean>(false);
   const speedBoundsRef = useRef<{
     start: number;
     sourceDur: number;
@@ -385,6 +393,7 @@ export const GamesView: React.FC = () => {
   const [timeframe, setTimeframe] = useState<'all' | 'weekly' | 'monthly'>('all');
   const [leaderboardGame, setLeaderboardGame] = useState<LeaderboardGameFilter>('all');
   const [leadersLoading, setLeadersLoading] = useState(false);
+  const [leadersError, setLeadersError] = useState<string | null>(null);
 
   // Live 1s clock for MSK countdown & sync cached auth user id for 0ms lock
   useEffect(() => {
@@ -418,6 +427,7 @@ export const GamesView: React.FC = () => {
   }, []);
 
   const stopSpeedPlayback = useCallback((resetToStart = true) => {
+    speedWantPlayRef.current = false;
     if (speedTimerRef.current !== null) {
       window.clearInterval(speedTimerRef.current);
       speedTimerRef.current = null;
@@ -438,6 +448,10 @@ export const GamesView: React.FC = () => {
 
   const destroySpeedAudio = useCallback(() => {
     stopSpeedPlayback(false);
+    if (speedProxyCleanupRef.current) {
+      speedProxyCleanupRef.current();
+      speedProxyCleanupRef.current = null;
+    }
     if (speedAudioRef.current) {
       speedAudioRef.current.onended = null;
       speedAudioRef.current.onerror = null;
@@ -452,6 +466,7 @@ export const GamesView: React.FC = () => {
   }, [stopSpeedPlayback]);
 
   const stopSnippetPlayback = useCallback((resetToStart = true) => {
+    snippetWantPlayRef.current = false;
     if (snippetTimerRef.current !== null) {
       window.clearInterval(snippetTimerRef.current);
       snippetTimerRef.current = null;
@@ -472,6 +487,10 @@ export const GamesView: React.FC = () => {
 
   const destroySnippetAudio = useCallback(() => {
     stopSnippetPlayback(false);
+    if (snippetProxyCleanupRef.current) {
+      snippetProxyCleanupRef.current();
+      snippetProxyCleanupRef.current = null;
+    }
     if (snippetAudioRef.current) {
       snippetAudioRef.current.onended = null;
       snippetAudioRef.current.onerror = null;
@@ -516,6 +535,27 @@ export const GamesView: React.FC = () => {
         const cycleId = data.challenge_date || getMoscow12hCycle().cycleId;
         const effectiveUid = user?.id || 'guest';
         const serverCompleted = Boolean(data.alreadyPlayed || data.completed || data.already_completed);
+
+        // Pre-warm audio element for instant play + VPN fallback when round is active
+        if (!serverCompleted && data.audio_url) {
+          try {
+            const warm = new Audio(resolvePreferredMediaUrl(data.audio_url));
+            warm.preload = 'auto';
+            (warm as unknown as { playsInline?: boolean }).playsInline = true;
+            warm.setAttribute('playsinline', '');
+            warm.setAttribute('data-raw-url', data.audio_url);
+            snippetProxyCleanupRef.current = attachAudioProxyFallback(warm, data.audio_url, {
+              stallTimeoutMs: 3500,
+              shouldResumeOnSwitch: () => snippetWantPlayRef.current,
+              onFatalError: () => {
+                stopSnippetPlayback(false);
+                setGuessError('Ошибка воспроизведения аудиофайла.');
+              },
+            });
+            snippetAudioRef.current = warm;
+            warm.load();
+          } catch {}
+        }
 
         if (serverCompleted) {
           setGuessCompleted(true);
@@ -787,6 +827,11 @@ export const GamesView: React.FC = () => {
         const effectiveUid = user?.id || 'guest';
         const serverCompleted = Boolean(data.alreadyPlayed || data.completed || data.already_completed);
 
+        // Pre-warm first reversed chunk silently so Play decodes from memory immediately
+        if (!serverCompleted && data.audio_url) {
+          prefetchAudioRawChunks(data.audio_url, { snippetStart: data.snippet_start }).catch(() => {});
+        }
+
         if (serverCompleted) {
           setReverseCompleted(true);
           if (data.previous_attempt) {
@@ -874,6 +919,27 @@ export const GamesView: React.FC = () => {
         const effectiveUid = user?.id || 'guest';
         const serverCompleted = Boolean(data.alreadyPlayed || data.completed || data.already_completed);
 
+        if (!serverCompleted && data.audio_url) {
+          try {
+            const warm = new Audio(resolvePreferredMediaUrl(data.audio_url));
+            warm.preload = 'auto';
+            (warm as unknown as { playsInline?: boolean }).playsInline = true;
+            warm.setAttribute('playsinline', '');
+            warm.setAttribute('data-raw-url', data.audio_url);
+            speedProxyCleanupRef.current = attachAudioProxyFallback(warm, data.audio_url, {
+              stallTimeoutMs: 3500,
+              shouldResumeOnSwitch: () => speedWantPlayRef.current,
+              onSwitchedToProxy: () => applySpeedAudioProperties(warm, rate),
+              onFatalError: () => {
+                stopSpeedPlayback(false);
+                setSpeedError('Не удалось загрузить или воспроизвести аудиофайл.');
+              },
+            });
+            speedAudioRef.current = warm;
+            warm.load();
+          } catch {}
+        }
+
         if (serverCompleted) {
           setSpeedCompleted(true);
           if (data.previous_attempt) {
@@ -935,17 +1001,21 @@ export const GamesView: React.FC = () => {
 
   const loadLeaderboard = useCallback(async (tf: 'all' | 'weekly' | 'monthly', game: LeaderboardGameFilter) => {
     setLeadersLoading(true);
+    setLeadersError(null);
     try {
-      const res = await fetch(
+      const res = await fetchWithTimeout(
         `/api/games/leaderboard?timeframe=${encodeURIComponent(tf)}&game=${encodeURIComponent(game)}`,
         { cache: 'no-store' }
       );
       const data = await safeJson<any>(res, null);
       if (res.ok && data) {
         setLeaderboard(data.leaders || []);
+      } else {
+        setLeadersError(data?.error || 'Не удалось загрузить таблицу лидеров.');
       }
-    } catch (e) {
+    } catch (e: any) {
       console.error(e);
+      setLeadersError(e?.message || 'Ошибка соединения при загрузке рейтинга.');
     } finally {
       setLeadersLoading(false);
     }
@@ -1069,13 +1139,23 @@ export const GamesView: React.FC = () => {
     }
 
     let audio = snippetAudioRef.current;
-    const resolvedTargetSrc = new URL(guessRound.audio_url, window.location.origin).href;
-    if (!audio || audio.src !== resolvedTargetSrc) {
+    const rawTarget = guessRound.audio_url;
+    const currentRaw = audio?.getAttribute('data-raw-url');
+    if (!audio || currentRaw !== rawTarget) {
       destroySnippetAudio();
-      audio = new Audio(guessRound.audio_url);
-      audio.preload = 'metadata';
+      audio = new Audio(resolvePreferredMediaUrl(rawTarget));
+      audio.preload = 'auto';
       (audio as unknown as { playsInline?: boolean }).playsInline = true;
       audio.setAttribute('playsinline', '');
+      audio.setAttribute('data-raw-url', rawTarget);
+      snippetProxyCleanupRef.current = attachAudioProxyFallback(audio, rawTarget, {
+        stallTimeoutMs: 3500,
+        shouldResumeOnSwitch: () => snippetWantPlayRef.current,
+        onFatalError: () => {
+          stopSnippetPlayback(false);
+          setGuessError('Ошибка воспроизведения аудиофайла.');
+        },
+      });
       snippetAudioRef.current = audio;
     }
 
@@ -1092,10 +1172,6 @@ export const GamesView: React.FC = () => {
     };
 
     audio.onended = () => stopSnippetPlayback(true);
-    audio.onerror = () => {
-      stopSnippetPlayback(false);
-      setGuessError('Ошибка воспроизведения аудиофайла.');
-    };
     audio.ontimeupdate = enforceBounds;
     audio.onwaiting = () => setGuessAudioLoading(true);
     audio.oncanplay = () => setGuessAudioLoading(false);
@@ -1110,6 +1186,7 @@ export const GamesView: React.FC = () => {
         audio.currentTime = bounds.start;
       } catch {}
 
+      snippetWantPlayRef.current = true;
       audio
         .play()
         .then(() => {
@@ -1119,19 +1196,25 @@ export const GamesView: React.FC = () => {
           if (snippetTimerRef.current !== null) window.clearInterval(snippetTimerRef.current);
           snippetTimerRef.current = window.setInterval(enforceBounds, 50);
         })
-        .catch(() => {
-          stopSnippetPlayback(false);
-          setGuessError('Браузер заблокировал воспроизведение или файл недоступен.');
+        .catch((e: any) => {
+          if (e?.name === 'AbortError') return;
+          if (e?.name === 'NotAllowedError') {
+            stopSnippetPlayback(false);
+            setGuessError('Браузер заблокировал воспроизведение. Нажмите ещё раз.');
+          }
         });
     };
 
+    snippetWantPlayRef.current = true;
     setGuessAudioLoading(true);
     if (audio.readyState >= 1) {
       startPlayback();
     } else {
       const onLoaded = () => {
         audio?.removeEventListener('loadedmetadata', onLoaded);
-        startPlayback();
+        if (snippetWantPlayRef.current) {
+          startPlayback();
+        }
       };
       audio.addEventListener('loadedmetadata', onLoaded);
       audio.load();
@@ -1267,13 +1350,24 @@ export const GamesView: React.FC = () => {
 
     const rate: 0.5 | 2.5 = speedRound.speed_mode === 2.5 ? 2.5 : 0.5;
     let audio = speedAudioRef.current;
-    const resolvedTargetSrc = new URL(speedRound.audio_url, window.location.origin).href;
-    if (!audio || audio.src !== resolvedTargetSrc) {
+    const rawTarget = speedRound.audio_url;
+    const currentRaw = audio?.getAttribute('data-raw-url');
+    if (!audio || currentRaw !== rawTarget) {
       destroySpeedAudio();
-      audio = new Audio(speedRound.audio_url);
-      audio.preload = 'metadata';
+      audio = new Audio(resolvePreferredMediaUrl(rawTarget));
+      audio.preload = 'auto';
       (audio as unknown as { playsInline?: boolean }).playsInline = true;
       audio.setAttribute('playsinline', '');
+      audio.setAttribute('data-raw-url', rawTarget);
+      speedProxyCleanupRef.current = attachAudioProxyFallback(audio, rawTarget, {
+        stallTimeoutMs: 3500,
+        shouldResumeOnSwitch: () => speedWantPlayRef.current,
+        onSwitchedToProxy: () => applySpeedAudioProperties(audio!, rate),
+        onFatalError: () => {
+          stopSpeedPlayback(false);
+          setSpeedError('Не удалось загрузить или воспроизвести аудиофайл.');
+        },
+      });
       speedAudioRef.current = audio;
     }
 
@@ -1312,12 +1406,9 @@ export const GamesView: React.FC = () => {
     };
     audio.ontimeupdate = enforceSpeedBounds;
     audio.onended = () => stopSpeedPlayback(true);
-    audio.onerror = () => {
-      stopSpeedPlayback(false);
-      setSpeedError('Не удалось загрузить или воспроизвести аудиофайл.');
-    };
 
     syncBoundsAndSeek();
+    speedWantPlayRef.current = true;
     setSpeedAudioDecoding(true);
 
     // Call play() synchronously inside click gesture so iOS Safari unlocks HTML5 Audio immediately
@@ -1332,9 +1423,12 @@ export const GamesView: React.FC = () => {
         if (speedTimerRef.current !== null) window.clearInterval(speedTimerRef.current);
         speedTimerRef.current = window.setInterval(enforceSpeedBounds, 50);
       })
-      .catch(() => {
-        stopSpeedPlayback(false);
-        setSpeedError('Браузер заблокировал воспроизведение или файл недоступен.');
+      .catch((e: any) => {
+        if (e?.name === 'AbortError') return;
+        if (e?.name === 'NotAllowedError') {
+          stopSpeedPlayback(false);
+          setSpeedError('Браузер заблокировал воспроизведение. Нажмите ещё раз.');
+        }
       });
   };
 
@@ -1925,6 +2019,8 @@ export const GamesView: React.FC = () => {
         )}
       </div>
 
+      <GothicSectionDivider variant="crimson" />
+
       {/* Responsive Game Tabs */}
       <div className="flex flex-wrap items-center justify-center gap-1.5 sm:gap-2 border-b border-white/[0.06] pb-3 font-mono text-[11px] sm:text-xs">
         {tabs.map((tab) => (
@@ -1932,9 +2028,9 @@ export const GamesView: React.FC = () => {
             key={tab.id}
             type="button"
             onClick={() => setActiveTab(tab.id)}
-            className={`flex items-center gap-1.5 px-3 sm:px-3.5 py-2 rounded uppercase tracking-wider transition-all cursor-pointer ${
+            className={`flex items-center gap-1.5 px-3 sm:px-3.5 py-2.5 min-h-[40px] rounded uppercase tracking-wider transition-all cursor-pointer ${
               activeTab === tab.id
-                ? 'bg-white/[0.1] text-white border border-white/[0.18]'
+                ? 'bg-[#821c2c]/25 text-white border border-[#9e283b]/55 shadow-[0_0_16px_rgba(130,28,44,0.2)]'
                 : 'text-[#8e877e] hover:text-[#ded8ce] border border-transparent'
             }`}
           >
@@ -1951,7 +2047,8 @@ export const GamesView: React.FC = () => {
         <div className="max-w-xl mx-auto space-y-4">
           {renderScheduleBar('Обновление каждые 12ч', guessRound?.challenge_date, guessCountdown)}
 
-          <div className="bg-[#100f13] border border-white/[0.08] p-6 sm:p-8 rounded-xl shadow-2xl text-center space-y-6">
+          <div className="relative aod-gothic-card p-6 sm:p-8 rounded-xl shadow-2xl text-center space-y-6">
+            <GothicCornerOrnaments variant="crimson" />
             <div className="space-y-1">
               <span className="font-mono text-[10px] uppercase tracking-[0.22em] text-[#8e877e]">
                 Аудио-испытание · 5 сек
@@ -2421,7 +2518,8 @@ export const GamesView: React.FC = () => {
         <div className="max-w-xl mx-auto space-y-4">
           {renderScheduleBar('Обновление каждые 12ч', lyricsRound?.challenge_date, lyricsCountdown)}
 
-          <div className="bg-[#100f13] border border-white/[0.08] p-6 sm:p-8 rounded-xl shadow-2xl space-y-6">
+          <div className="relative aod-gothic-card p-6 sm:p-8 rounded-xl shadow-2xl space-y-6">
+            <GothicCornerOrnaments variant="crimson" />
             <div className="text-center space-y-1">
               <span className="font-mono text-[10px] uppercase tracking-[0.22em] text-[#8e877e]">
                 Тексты deathmarried
@@ -2579,7 +2677,8 @@ export const GamesView: React.FC = () => {
         <div className="max-w-xl mx-auto space-y-4">
           {renderScheduleBar('Обновление каждые 12ч', reverseRound?.challenge_date, reverseCountdown)}
 
-          <div className="bg-[#100f13] border border-white/[0.08] p-6 sm:p-8 rounded-xl shadow-2xl text-center space-y-6">
+          <div className="relative aod-gothic-card p-6 sm:p-8 rounded-xl shadow-2xl text-center space-y-6">
+            <GothicCornerOrnaments variant="crimson" />
             <div className="space-y-1">
               <span className="font-mono text-[10px] uppercase tracking-[0.22em] text-[#8e877e]">
                 Реверс-испытание · 5 сек
@@ -2779,7 +2878,8 @@ export const GamesView: React.FC = () => {
         <div className="max-w-xl mx-auto space-y-4">
           {renderScheduleBar('Обновление каждые 12ч', speedRound?.challenge_date, speedCountdown)}
 
-          <div className="bg-[#100f13] border border-white/[0.08] p-6 sm:p-8 rounded-xl shadow-2xl text-center space-y-6">
+          <div className="relative aod-gothic-card p-6 sm:p-8 rounded-xl shadow-2xl text-center space-y-6">
+            <GothicCornerOrnaments variant="crimson" />
             <div className="space-y-2">
               <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md border border-white/[0.12] bg-white/[0.05] font-mono text-[11px] uppercase tracking-wider text-[#f2eee9]">
                 <Gauge className="w-3.5 h-3.5 text-[#c94a5e]" />
@@ -3030,7 +3130,7 @@ export const GamesView: React.FC = () => {
             </div>
           </div>
 
-          <div className="bg-[#100f13] border border-white/[0.08] rounded-xl overflow-hidden font-mono text-xs shadow-2xl">
+          <div className="aod-gothic-card rounded-xl overflow-hidden font-mono text-xs shadow-2xl">
             <div className="grid grid-cols-12 px-4 py-3 border-b border-white/[0.06] text-[10px] tracking-wider uppercase text-[#736c64]">
               <span className="col-span-2 sm:col-span-1">{t('rank')}</span>
               <span className="col-span-6 sm:col-span-7">{t('apostle')}</span>
@@ -3044,6 +3144,23 @@ export const GamesView: React.FC = () => {
 
             {leadersLoading ? (
               <div className="py-12 text-center text-xs text-[#8e877e]">Загрузка таблицы лидеров...</div>
+            ) : leadersError ? (
+              <div className="py-10 px-4 text-center space-y-3">
+                <div className="inline-flex items-center gap-2 text-xs text-[#e8909c]">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{leadersError}</span>
+                </div>
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => loadLeaderboard(timeframe, leaderboardGame)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded bg-white/[0.08] hover:bg-white/[0.16] text-xs text-white uppercase tracking-wider cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Повторить</span>
+                  </button>
+                </div>
+              </div>
             ) : leaderboard.length === 0 ? (
               <div className="py-12 text-center text-xs text-[#8e877e]">{t('leaderboardEmpty')}</div>
             ) : (
@@ -3055,7 +3172,7 @@ export const GamesView: React.FC = () => {
                       type="button"
                       key={lead.id}
                       onClick={() => window.dispatchEvent(new CustomEvent('navigate-profile', { detail: lead.nickname }))}
-                      className={`w-full text-left grid grid-cols-12 items-center px-4 py-3 transition-colors cursor-pointer ${
+                      className={`w-full text-left grid grid-cols-12 items-center px-2.5 sm:px-4 py-3 transition-colors cursor-pointer ${
                         user?.id === lead.id ? 'bg-white/[0.04]' : 'hover:bg-white/[0.03]'
                       }`}
                     >
@@ -3079,10 +3196,9 @@ export const GamesView: React.FC = () => {
                             lead.equipped_frame || 'border border-white/10'
                           }`}
                         >
-                          <img
+                          <ProxiedImage
                             src={lead.avatar_url || '/assets/aistudio/photo_2026-09-21_19-56-44_8c854c0f.jpg'}
                             alt={lead.nickname}
-                            loading="lazy"
                             className="w-full h-full object-cover"
                           />
                         </div>

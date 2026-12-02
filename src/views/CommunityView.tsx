@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useI18n } from '../context/I18nContext.js';
 import { useAuth, authFetch } from '../context/AuthContext.js';
 import { Post, PostCategory, Comment } from '../types/index.js';
@@ -7,6 +7,8 @@ import { prepareAndUploadMedia } from '../utils/mediaCompression.js';
 import { formatHandle, renderEquippedBadge, renderEquippedTitle } from '../utils/cosmetics.js';
 import { RulesModal, hasAcceptedRules } from '../components/RulesModal.js';
 import { dispatchAchievementUnlocked } from '../components/AchievementToast.js';
+import { ProxiedImage } from '../components/ProxiedMedia.js';
+import { GothicSectionDivider } from '../components/GothicOrnament.js';
 import {
   MessageSquare,
   Clock,
@@ -48,7 +50,10 @@ export const CommunityView: React.FC = () => {
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [sort, setSort] = useState<'new' | 'popular' | 'discussed'>('new');
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [loading, setLoading] = useState(true);
+  const [postsLoadError, setPostsLoadError] = useState<string | null>(null);
+  const postsAbortRef = useRef<AbortController | null>(null);
 
   // Single post thread view
   const [activePost, setActivePost] = useState<Post | null>(null);
@@ -168,26 +173,48 @@ export const CommunityView: React.FC = () => {
     }
   };
 
-  const fetchPosts = async () => {
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(search.trim());
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
+  const fetchPosts = useCallback(async () => {
+    postsAbortRef.current?.abort();
+    const controller = new AbortController();
+    postsAbortRef.current = controller;
+
     setLoading(true);
+    setPostsLoadError(null);
     try {
       const params = new URLSearchParams();
       if (selectedCategory !== 'all') params.set('category', selectedCategory);
       if (sort) params.set('sort', sort);
-      if (search.trim()) params.set('search', search.trim());
+      if (debouncedSearch) params.set('search', debouncedSearch);
 
-      const res = await authFetch(`/api/community/posts?${params.toString()}`);
+      const res = await authFetch(`/api/community/posts?${params.toString()}`, {
+        signal: controller.signal,
+      });
       const data = await safeJson<{ posts?: Post[]; error?: string }>(res, { posts: [] });
+      if (controller.signal.aborted) return;
       if (!res.ok) {
-        showError(data?.error || (lang === 'ru' ? 'Не удалось загрузить обсуждения' : 'Failed to load discussions'));
+        const errText = data?.error || (lang === 'ru' ? 'Не удалось загрузить обсуждения' : 'Failed to load discussions');
+        setPostsLoadError(errText);
+        showError(errText);
       }
       setPosts(data.posts || []);
     } catch (e: any) {
-      showError(e?.message || (lang === 'ru' ? 'Ошибка сети' : 'Network error'));
+      if (e?.name === 'AbortError' || controller.signal.aborted) return;
+      const errText = e?.message || (lang === 'ru' ? 'Ошибка сети' : 'Network error');
+      setPostsLoadError(errText);
+      showError(errText);
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) {
+        setLoading(false);
+      }
     }
-  };
+  }, [selectedCategory, sort, debouncedSearch, lang]);
 
   useEffect(() => {
     fetchCategories();
@@ -195,7 +222,10 @@ export const CommunityView: React.FC = () => {
 
   useEffect(() => {
     fetchPosts();
-  }, [selectedCategory, sort, search, user?.id]);
+    return () => {
+      postsAbortRef.current?.abort();
+    };
+  }, [fetchPosts, user?.id]);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -702,7 +732,7 @@ export const CommunityView: React.FC = () => {
       )}
 
       {/* Header */}
-      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 pb-6 border-b border-white/[0.08]">
+      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 pb-2">
         <div>
           <h1 className="font-display text-2xl sm:text-4xl tracking-[0.2em] uppercase text-[#f2eee9] font-medium">
             {t('communityTitle')}
@@ -714,12 +744,13 @@ export const CommunityView: React.FC = () => {
 
         <button
           onClick={handleOpenCreateModal}
-          className="flex items-center gap-2 font-mono text-xs tracking-wider uppercase px-5 py-2.5 bg-white/[0.08] hover:bg-white/[0.16] border border-white/[0.15] text-white rounded-lg transition-colors cursor-pointer"
+          className="aod-crimson-sheen flex items-center gap-2 font-mono text-xs tracking-wider uppercase px-5 py-2.5 bg-[#5a1622]/75 hover:bg-[#721b2b] border border-[#9e283b]/70 text-white rounded-lg transition-colors cursor-pointer"
         >
           <Plus className="w-4 h-4" />
           {t('newTopic')}
         </button>
       </div>
+      <GothicSectionDivider variant="crimson" className="-mt-4" />
 
       {activePost ? (
         /* SINGLE THREAD VIEW */
@@ -741,8 +772,9 @@ export const CommunityView: React.FC = () => {
                   onClick={() => goToProfile(activePost.author_nickname)}
                   className={`w-10 h-10 rounded-full overflow-hidden bg-black shrink-0 cursor-pointer ${activePost.author_frame || 'border border-white/10'}`}
                 >
-                  <img
-                    src={activePost.author_avatar || '/assets/aistudio/photo_2026-09-21_19-56-44_8c854c0f.jpg'}
+                  <ProxiedImage
+                    src={activePost.author_avatar}
+                    fallbackSrc="/assets/aistudio/photo_2026-09-21_19-56-44_8c854c0f.jpg"
                     alt={activePost.author_name}
                     loading="lazy"
                     className="w-full h-full object-cover"
@@ -914,7 +946,7 @@ export const CommunityView: React.FC = () => {
 
               {activePost.media_url && (
                 <div className="rounded-lg overflow-hidden border border-white/[0.08] max-h-96 bg-black">
-                  <img
+                  <ProxiedImage
                     src={activePost.media_url}
                     alt={activePost.title}
                     loading="lazy"
@@ -1029,16 +1061,17 @@ export const CommunityView: React.FC = () => {
                   return (
                     <div key={cm.id} className="space-y-3">
                       {/* Top-level comment */}
-                      <div className="p-4 rounded-lg bg-[#151419] border border-white/[0.06] space-y-2">
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="p-3.5 sm:p-4 rounded-lg bg-[#151419] border border-white/[0.06] space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2 min-w-0">
                             <button
                               type="button"
                               onClick={() => goToProfile(cm.author_nickname)}
                               className={`w-7 h-7 rounded-full overflow-hidden bg-black shrink-0 cursor-pointer ${cm.author_frame || 'border border-white/10'}`}
                             >
-                              <img
-                                src={cm.author_avatar || '/assets/aistudio/photo_2026-09-21_19-56-44_8c854c0f.jpg'}
+                              <ProxiedImage
+                                src={cm.author_avatar}
+                                fallbackSrc="/assets/aistudio/photo_2026-09-21_19-56-44_8c854c0f.jpg"
                                 alt={cm.author_name}
                                 loading="lazy"
                                 className="w-full h-full object-cover"
@@ -1089,11 +1122,11 @@ export const CommunityView: React.FC = () => {
                           </div>
                         </div>
 
-                        <p className="text-xs text-[#ded8ce] leading-relaxed pl-9 font-sans">
+                        <p className="text-xs text-[#ded8ce] leading-relaxed pl-0 sm:pl-9 font-sans safe-text-wrap">
                           {cm.content}
                         </p>
 
-                        <div className="pl-9 pt-1 flex items-center gap-3 font-mono text-[10px]">
+                        <div className="pl-0 sm:pl-9 pt-1 flex items-center gap-3 font-mono text-[10px]">
                           <button
                             onClick={() => {
                               if (!user) openAuth('login');
@@ -1109,18 +1142,19 @@ export const CommunityView: React.FC = () => {
 
                       {/* Nested Replies */}
                       {replies.length > 0 && (
-                        <div className="pl-6 sm:pl-8 space-y-2 border-l border-white/[0.06] ml-4">
+                        <div className="pl-3 sm:pl-8 space-y-2 border-l border-white/[0.06] ml-2 sm:ml-4">
                           {replies.map((reply) => (
-                            <div key={reply.id} className="p-3.5 rounded-lg bg-[#18171f] border border-white/[0.05] space-y-1.5">
-                              <div className="flex items-center justify-between gap-2">
-                                <div className="flex items-center gap-2 min-w-0">
+                            <div key={reply.id} className="p-3 sm:p-3.5 rounded-lg bg-[#18171f] border border-white/[0.05] space-y-1.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-2 min-w-0">
                                   <button
                                     type="button"
                                     onClick={() => goToProfile(reply.author_nickname)}
                                     className={`w-6 h-6 rounded-full overflow-hidden bg-black shrink-0 cursor-pointer ${reply.author_frame || 'border border-white/10'}`}
                                   >
-                                    <img
-                                      src={reply.author_avatar || '/assets/aistudio/photo_2026-09-21_19-56-44_8c854c0f.jpg'}
+                                    <ProxiedImage
+                                      src={reply.author_avatar}
+                                      fallbackSrc="/assets/aistudio/photo_2026-09-21_19-56-44_8c854c0f.jpg"
                                       alt={reply.author_name}
                                       loading="lazy"
                                       className="w-full h-full object-cover"
@@ -1156,7 +1190,7 @@ export const CommunityView: React.FC = () => {
                                   )}
                                 </div>
                               </div>
-                              <p className="text-xs text-[#ded8ce] leading-relaxed pl-8 font-sans">
+                              <p className="text-xs text-[#ded8ce] leading-relaxed pl-0 sm:pl-8 font-sans safe-text-wrap">
                                 {reply.content}
                               </p>
                             </div>
@@ -1268,6 +1302,17 @@ export const CommunityView: React.FC = () => {
             <div className="py-16 text-center font-mono text-xs text-[#8e877e]">
               {lang === 'ru' ? 'Загрузка тем обсуждения...' : 'Loading discussions...'}
             </div>
+          ) : postsLoadError && posts.length === 0 ? (
+            <div className="py-14 px-4 text-center space-y-3 bg-[#1a0e12] rounded-xl border border-[#8a2a38]/50">
+              <p className="text-xs text-[#f5c6cb]">{postsLoadError}</p>
+              <button
+                type="button"
+                onClick={fetchPosts}
+                className="px-4 py-2 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] border border-white/[0.12] font-mono text-xs text-[#f2eee9] cursor-pointer"
+              >
+                {lang === 'ru' ? 'Повторить' : 'Retry'}
+              </button>
+            </div>
           ) : posts.length === 0 ? (
             <div className="py-16 text-center text-xs text-[#8e877e] bg-[#100f13] rounded-xl border border-white/[0.06]">
               {t('noTopicsFound')}
@@ -1364,8 +1409,9 @@ export const CommunityView: React.FC = () => {
                       className="flex items-center gap-2 hover:underline cursor-pointer"
                     >
                       <div className={`w-5 h-5 rounded-full overflow-hidden bg-black ${post.author_frame || 'border border-white/10'}`}>
-                        <img
-                          src={post.author_avatar || '/assets/aistudio/photo_2026-09-21_19-56-44_8c854c0f.jpg'}
+                        <ProxiedImage
+                          src={post.author_avatar}
+                          fallbackSrc="/assets/aistudio/photo_2026-09-21_19-56-44_8c854c0f.jpg"
                           alt={post.author_name}
                           loading="lazy"
                           className="w-full h-full object-cover"
@@ -1394,7 +1440,7 @@ export const CommunityView: React.FC = () => {
           aria-modal="true"
           className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fadeIn"
         >
-          <div className="relative w-full max-w-lg max-h-[90dvh] overflow-y-auto bg-[#0c0b0e] border border-white/[0.12] rounded-xl p-5 sm:p-6 space-y-5 shadow-2xl">
+          <div className="relative w-full max-w-lg max-h-[90dvh] overflow-y-auto aod-liquid-glass-modal aod-modal-panel rounded-xl p-5 sm:p-6 space-y-5 shadow-2xl">
             <div className="flex items-center justify-between border-b border-white/[0.08] pb-3">
               <h2 className="font-display text-lg tracking-wider uppercase text-[#f2eee9] font-medium">
                 {t('newTopic')}
@@ -1525,7 +1571,7 @@ export const CommunityView: React.FC = () => {
           aria-modal="true"
           className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fadeIn"
         >
-          <div className="relative w-full max-w-lg max-h-[90dvh] overflow-y-auto bg-[#0c0b0e] border border-white/[0.12] rounded-xl p-5 sm:p-6 space-y-5 shadow-2xl">
+          <div className="relative w-full max-w-lg max-h-[90dvh] overflow-y-auto aod-liquid-glass-modal aod-modal-panel rounded-xl p-5 sm:p-6 space-y-5 shadow-2xl">
             <div className="flex items-center justify-between border-b border-white/[0.08] pb-3">
               <h2 className="font-display text-lg tracking-wider uppercase text-[#f2eee9] font-medium">
                 {t('editBtn')}
@@ -1613,7 +1659,7 @@ export const CommunityView: React.FC = () => {
           aria-modal="true"
           className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fadeIn"
         >
-          <div className="relative w-full max-w-md max-h-[90dvh] overflow-y-auto bg-[#121016] border border-red-900/60 rounded-xl p-5 sm:p-6 space-y-4 shadow-2xl">
+          <div className="relative w-full max-w-md max-h-[90dvh] overflow-y-auto aod-liquid-glass-modal aod-modal-panel !border-red-900/60 rounded-xl p-5 sm:p-6 space-y-4 shadow-2xl">
             <div className="flex items-center gap-3">
               <div className="w-10 h-10 rounded-full bg-red-950/60 border border-red-800 flex items-center justify-center text-red-400 shrink-0">
                 <Trash2 className="w-5 h-5" />
@@ -1663,7 +1709,7 @@ export const CommunityView: React.FC = () => {
           aria-modal="true"
           className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fadeIn"
         >
-          <div className="relative w-full max-w-md max-h-[90dvh] overflow-y-auto bg-[#0c0b0e] border border-white/[0.12] rounded-xl p-5 sm:p-6 space-y-4 shadow-2xl">
+          <div className="relative w-full max-w-md max-h-[90dvh] overflow-y-auto aod-liquid-glass-modal aod-modal-panel rounded-xl p-5 sm:p-6 space-y-4 shadow-2xl">
             <div className="flex items-center justify-between border-b border-white/[0.08] pb-3">
               <h2 className="font-display text-base tracking-wider uppercase text-[#f2eee9]">
                 {lang === 'ru' ? 'Пожаловаться на нарушение' : 'Report Violation'}

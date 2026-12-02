@@ -7,6 +7,8 @@ import { prepareAndUploadMedia, AUDIO_ACCEPT_ATTR } from '../utils/mediaCompress
 import { formatHandle } from '../utils/cosmetics.js';
 import { RulesModal, hasAcceptedRules } from '../components/RulesModal.js';
 import { dispatchAchievementUnlocked } from '../components/AchievementToast.js';
+import { ProxiedImage, ProxiedAudio, ProxiedVideo } from '../components/ProxiedMedia.js';
+import { GothicSectionDivider } from '../components/GothicOrnament.js';
 import {
   Sparkles,
   Search,
@@ -41,7 +43,10 @@ export const CreationsView: React.FC = () => {
   const [creations, setCreations] = useState<Creation[]>([]);
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [loading, setLoading] = useState(true);
+  const [creationsError, setCreationsError] = useState<string | null>(null);
+  const creationsAbortRef = useRef<AbortController | null>(null);
 
   // Selected creation modal state
   const [activeCreation, setActiveCreation] = useState<Creation | null>(null);
@@ -136,26 +141,51 @@ export const CreationsView: React.FC = () => {
     return isNaN(d.getTime()) ? dateStr : d.toLocaleDateString();
   };
 
-  const fetchCreations = async () => {
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(search.trim());
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
+  const fetchCreations = useCallback(async () => {
+    creationsAbortRef.current?.abort();
+    const controller = new AbortController();
+    creationsAbortRef.current = controller;
+
     setLoading(true);
+    setCreationsError(null);
     try {
       const params = new URLSearchParams();
       if (selectedCategory !== 'all') params.set('category', selectedCategory);
-      if (search.trim()) params.set('search', search.trim());
+      if (debouncedSearch) params.set('search', debouncedSearch);
 
-      const res = await authFetch(`/api/creations?${params.toString()}`);
-      const data = await safeJson<{ creations?: Creation[] }>(res, { creations: [] });
+      const res = await authFetch(`/api/creations?${params.toString()}`, {
+        signal: controller.signal,
+      });
+      const data = await safeJson<{ creations?: Creation[]; error?: string }>(res, { creations: [] });
+      if (controller.signal.aborted) return;
+      if (!res.ok) {
+        setCreationsError(data.error || (lang === 'ru' ? 'Не удалось загрузить работы.' : 'Failed to load creations.'));
+      }
       setCreations(data.creations || []);
-    } catch (e) {
+    } catch (e: any) {
+      if (e?.name === 'AbortError' || controller.signal.aborted) return;
       console.error(e);
+      setCreationsError(lang === 'ru' ? 'Ошибка сети при загрузке галереи.' : 'Network error loading gallery.');
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) {
+        setLoading(false);
+      }
     }
-  };
+  }, [selectedCategory, debouncedSearch, lang]);
 
   useEffect(() => {
     fetchCreations();
-  }, [selectedCategory, search, user?.id]);
+    return () => {
+      creationsAbortRef.current?.abort();
+    };
+  }, [fetchCreations, user?.id]);
 
   const openCreationById = async (creationId: string, initialCreation?: Creation) => {
     if (initialCreation) {
@@ -618,7 +648,7 @@ export const CreationsView: React.FC = () => {
       )}
 
       {/* Header */}
-      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 pb-6 border-b border-white/[0.08]">
+      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 pb-2">
         <div>
           <h1 className="font-display text-2xl sm:text-4xl tracking-[0.2em] uppercase text-[#f2eee9] font-medium">
             {t('creationsTitle')}
@@ -636,12 +666,13 @@ export const CreationsView: React.FC = () => {
               setPublishModalOpen(true);
             })
           }
-          className="flex items-center gap-2 font-mono text-xs tracking-wider uppercase px-5 py-2.5 bg-white/[0.08] hover:bg-white/[0.16] border border-white/[0.15] text-white rounded-lg transition-colors cursor-pointer"
+          className="aod-crimson-sheen flex items-center gap-2 font-mono text-xs tracking-wider uppercase px-5 py-2.5 bg-[#5a1622]/75 hover:bg-[#721b2b] border border-[#9e283b]/70 text-white rounded-lg transition-colors cursor-pointer"
         >
           <Plus className="w-4 h-4" />
           {t('publishCreation')}
         </button>
       </div>
+      <GothicSectionDivider variant="crimson" className="-mt-4" />
 
       {/* Filter and Categories Bar */}
       <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 w-full max-w-full min-w-0">
@@ -694,6 +725,17 @@ export const CreationsView: React.FC = () => {
         <div className="py-20 text-center font-mono text-xs text-[#8e877e]">
           {lang === 'ru' ? 'Загрузка галереи авторов...' : 'Loading creators gallery...'}
         </div>
+      ) : creationsError && creations.length === 0 ? (
+        <div className="py-16 px-4 text-center space-y-3 bg-[#1a0e12] rounded-xl border border-[#8a2a38]/50">
+          <p className="text-xs text-[#f5c6cb]">{creationsError}</p>
+          <button
+            type="button"
+            onClick={fetchCreations}
+            className="px-4 py-2 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] border border-white/[0.12] font-mono text-xs text-[#f2eee9] cursor-pointer"
+          >
+            {lang === 'ru' ? 'Повторить' : 'Retry'}
+          </button>
+        </div>
       ) : creations.length === 0 ? (
         <div className="py-20 text-center text-xs text-[#8e877e] bg-[#100f13] rounded-xl border border-white/[0.06]">
           {t('noCreations')}
@@ -709,7 +751,7 @@ export const CreationsView: React.FC = () => {
               {/* Media Thumbnail */}
               <div className="relative aspect-video w-full bg-[#0a0a0d] overflow-hidden flex items-center justify-center">
                 {creation.media_type === 'image' ? (
-                  <img
+                  <ProxiedImage
                     src={creation.media_url}
                     alt={creation.title}
                     loading="lazy"
@@ -764,8 +806,9 @@ export const CreationsView: React.FC = () => {
                     className="flex items-center gap-2 hover:underline cursor-pointer min-w-0"
                   >
                     <div className={`w-5 h-5 rounded-full overflow-hidden bg-black shrink-0 ${creation.author_frame || 'border border-white/10'}`}>
-                      <img
-                        src={creation.author_avatar || '/assets/aistudio/photo_2026-09-21_19-56-44_8c854c0f.jpg'}
+                      <ProxiedImage
+                        src={creation.author_avatar}
+                        fallbackSrc="/assets/aistudio/photo_2026-09-21_19-56-44_8c854c0f.jpg"
                         alt={creation.author_name}
                         loading="lazy"
                         className="w-full h-full object-cover"
@@ -827,9 +870,9 @@ export const CreationsView: React.FC = () => {
           aria-modal="true"
           className="fixed inset-0 z-[110] flex items-center justify-center p-3 sm:p-4 bg-black/85 backdrop-blur-md animate-fadeIn"
         >
-          <div className="relative w-full max-w-3xl bg-[#0c0b0e] border border-white/[0.12] rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90dvh]">
+          <div className="relative w-full max-w-3xl aod-liquid-glass-modal aod-modal-panel rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90dvh]">
             {/* Top Bar */}
-            <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 border-b border-white/[0.08] bg-[#111015]">
+            <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 border-b border-white/[0.08] bg-[#111015]/75">
               <div className="flex flex-wrap items-center gap-3 min-w-0">
                 <button
                   type="button"
@@ -840,8 +883,9 @@ export const CreationsView: React.FC = () => {
                   className="flex items-center gap-3 text-left hover:underline cursor-pointer"
                 >
                   <div className={`w-8 h-8 rounded-full overflow-hidden bg-black ${activeCreation.author_frame || 'border border-white/10'}`}>
-                    <img
-                      src={activeCreation.author_avatar || '/assets/aistudio/photo_2026-09-21_19-56-44_8c854c0f.jpg'}
+                    <ProxiedImage
+                      src={activeCreation.author_avatar}
+                      fallbackSrc="/assets/aistudio/photo_2026-09-21_19-56-44_8c854c0f.jpg"
                       alt={activeCreation.author_name}
                       loading="lazy"
                       className="w-full h-full object-cover"
@@ -951,7 +995,7 @@ export const CreationsView: React.FC = () => {
               {/* Media viewer */}
               <div className="rounded-xl overflow-hidden bg-black border border-white/[0.08] max-h-96 flex items-center justify-center">
                 {activeCreation.media_type === 'image' ? (
-                  <img
+                  <ProxiedImage
                     src={activeCreation.media_url}
                     alt={activeCreation.title}
                     loading="lazy"
@@ -962,10 +1006,10 @@ export const CreationsView: React.FC = () => {
                     <div className="w-16 h-16 rounded-full bg-white/[0.08] border border-white/20 flex items-center justify-center mx-auto text-white">
                       <Music className="w-8 h-8" />
                     </div>
-                    <audio src={activeCreation.media_url} controls preload="none" className="w-full" />
+                    <ProxiedAudio src={activeCreation.media_url} controls preload="none" className="w-full" />
                   </div>
                 ) : (
-                  <video src={activeCreation.media_url} controls preload="metadata" className="max-h-96 w-full" />
+                  <ProxiedVideo src={activeCreation.media_url} controls preload="metadata" className="max-h-96 w-full" />
                 )}
               </div>
 
@@ -1187,7 +1231,7 @@ export const CreationsView: React.FC = () => {
           aria-modal="true"
           className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fadeIn"
         >
-          <div className="relative w-full max-w-lg max-h-[90dvh] overflow-y-auto bg-[#0c0b0e] border border-white/[0.12] rounded-xl p-5 sm:p-6 space-y-5 shadow-2xl">
+          <div className="relative w-full max-w-lg max-h-[90dvh] overflow-y-auto aod-liquid-glass-modal aod-modal-panel rounded-xl p-5 sm:p-6 space-y-5 shadow-2xl">
             <div className="flex items-center justify-between border-b border-white/[0.08] pb-3">
               <h2 className="font-display text-lg tracking-wider uppercase text-[#f2eee9] font-medium">
                 {t('publishCreation')}
@@ -1316,7 +1360,7 @@ export const CreationsView: React.FC = () => {
           aria-modal="true"
           className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fadeIn"
         >
-          <div className="relative w-full max-w-lg max-h-[90dvh] overflow-y-auto bg-[#0c0b0e] border border-white/[0.12] rounded-xl p-5 sm:p-6 space-y-5 shadow-2xl">
+          <div className="relative w-full max-w-lg max-h-[90dvh] overflow-y-auto aod-liquid-glass-modal aod-modal-panel rounded-xl p-5 sm:p-6 space-y-5 shadow-2xl">
             <div className="flex items-center justify-between border-b border-white/[0.08] pb-3">
               <h2 className="font-display text-lg tracking-wider uppercase text-[#f2eee9] font-medium">
                 {t('editBtn')}
@@ -1422,7 +1466,7 @@ export const CreationsView: React.FC = () => {
           aria-modal="true"
           className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fadeIn"
         >
-          <div className="relative w-full max-w-md max-h-[90dvh] overflow-y-auto bg-[#121016] border border-red-900/60 rounded-xl p-5 sm:p-6 space-y-4 shadow-2xl">
+          <div className="relative w-full max-w-md max-h-[90dvh] overflow-y-auto aod-liquid-glass-modal aod-modal-panel !border-red-900/60 rounded-xl p-5 sm:p-6 space-y-4 shadow-2xl">
             <div className="flex items-center gap-3">
               <div className="w-10 h-10 rounded-full bg-red-950/60 border border-red-800 flex items-center justify-center text-red-400 shrink-0">
                 <Trash2 className="w-5 h-5" />

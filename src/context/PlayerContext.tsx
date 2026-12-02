@@ -3,6 +3,10 @@ import { Track } from '../types/index.js';
 import { authFetch, getStoredToken } from './AuthContext.js';
 import { dispatchAchievementUnlocked } from '../components/AchievementToast.js';
 import { safeJson } from '../utils/logic.js';
+import {
+  attachAudioProxyFallback,
+  resolvePreferredMediaUrl,
+} from '../utils/mediaProxy.js';
 
 interface PlayerContextType {
   currentTrack: Track | null;
@@ -10,8 +14,6 @@ interface PlayerContextType {
   isVisible: boolean;
   isLoadingAudio: boolean;
   playbackError: string | null;
-  progress: number;
-  duration: number;
   volume: number;
   isMuted: boolean;
   shuffle: boolean;
@@ -33,14 +35,17 @@ interface PlayerContextType {
   hidePlayer: () => void;
 }
 
+interface PlayerProgressContextType {
+  progress: number;
+  duration: number;
+}
+
 const PlayerContext = createContext<PlayerContextType>({
   currentTrack: null,
   isPlaying: false,
   isVisible: false,
   isLoadingAudio: false,
   playbackError: null,
-  progress: 0,
-  duration: 0,
   volume: 0.8,
   isMuted: false,
   shuffle: false,
@@ -62,6 +67,11 @@ const PlayerContext = createContext<PlayerContextType>({
   hidePlayer: () => {},
 });
 
+const PlayerProgressContext = createContext<PlayerProgressContextType>({
+  progress: 0,
+  duration: 0,
+});
+
 export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [currentTrack, setCurrentTrack] = useState<Track | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -78,10 +88,18 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [queueOpen, setQueueOpen] = useState(false);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const prefetchAudioRef = useRef<HTMLAudioElement | null>(null);
+  const proxyCleanupRef = useRef<(() => void) | null>(null);
   const nextTrackRef = useRef<() => void>(() => {});
   const currentTrackRef = useRef<Track | null>(null);
   const listenedSecondsRef = useRef<number>(0);
   const lastTimeRef = useRef<number>(0);
+  const durationRef = useRef<number>(0);
+  const wantPlayRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    durationRef.current = duration;
+  }, [duration]);
 
   const reportTrackCompletion = useCallback((track: Track | null, durationSec: number) => {
     if (!track?.id || !getStoredToken()) return;
@@ -109,12 +127,20 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   // Initialize audio element once
   useEffect(() => {
     const audio = new Audio();
-    audio.preload = 'none';
+    audio.preload = 'metadata';
     audioRef.current = audio;
+
+    const syncDurationFromAudio = () => {
+      const d = audio.duration;
+      if (Number.isFinite(d) && d > 0) {
+        setDuration(d);
+      }
+    };
 
     const onTimeUpdate = () => {
       const nextTime = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
       setProgress(nextTime);
+      syncDurationFromAudio();
       const delta = nextTime - lastTimeRef.current;
       if (!audio.paused && delta > 0 && delta < 2.5) {
         listenedSecondsRef.current += delta;
@@ -123,14 +149,26 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
 
     const onLoadedMetadata = () => {
-      const nextDuration = Number.isFinite(audio.duration) ? audio.duration : 0;
-      setDuration(nextDuration);
+      syncDurationFromAudio();
       setIsLoadingAudio(false);
     };
 
     const onCanPlay = () => {
+      syncDurationFromAudio();
       setIsLoadingAudio(false);
       setPlaybackError(null);
+    };
+
+    const onPlaying = () => {
+      setIsPlaying(true);
+      setIsLoadingAudio(false);
+      setPlaybackError(null);
+    };
+
+    const onPause = () => {
+      if (!audio.seeking) {
+        setIsPlaying(false);
+      }
     };
 
     const onWaiting = () => {
@@ -138,43 +176,84 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     };
 
     const onEnded = () => {
+      wantPlayRef.current = false;
       const finished = currentTrackRef.current;
-      const dur = Number.isFinite(audio.duration) ? audio.duration : finished?.duration_seconds || 0;
+      const dur = Number.isFinite(audio.duration) && audio.duration > 0
+        ? audio.duration
+        : finished?.duration_seconds || durationRef.current || 0;
       reportTrackCompletion(finished, dur);
       listenedSecondsRef.current = 0;
       lastTimeRef.current = 0;
       nextTrackRef.current();
     };
 
-    const onError = () => {
-      setIsPlaying(false);
-      setIsLoadingAudio(false);
-      setPlaybackError('Audio file unavailable or failed to load');
-    };
-
     audio.addEventListener('timeupdate', onTimeUpdate);
     audio.addEventListener('loadedmetadata', onLoadedMetadata);
+    audio.addEventListener('durationchange', syncDurationFromAudio);
     audio.addEventListener('canplay', onCanPlay);
+    audio.addEventListener('playing', onPlaying);
+    audio.addEventListener('pause', onPause);
     audio.addEventListener('waiting', onWaiting);
     audio.addEventListener('ended', onEnded);
-    audio.addEventListener('error', onError);
 
     return () => {
+      if (proxyCleanupRef.current) {
+        proxyCleanupRef.current();
+        proxyCleanupRef.current = null;
+      }
       audio.removeEventListener('timeupdate', onTimeUpdate);
       audio.removeEventListener('loadedmetadata', onLoadedMetadata);
+      audio.removeEventListener('durationchange', syncDurationFromAudio);
       audio.removeEventListener('canplay', onCanPlay);
+      audio.removeEventListener('playing', onPlaying);
+      audio.removeEventListener('pause', onPause);
       audio.removeEventListener('waiting', onWaiting);
       audio.removeEventListener('ended', onEnded);
-      audio.removeEventListener('error', onError);
       audio.pause();
       audio.removeAttribute('src');
       audio.load();
+      if (prefetchAudioRef.current) {
+        prefetchAudioRef.current.removeAttribute('src');
+        prefetchAudioRef.current.load();
+        prefetchAudioRef.current = null;
+      }
     };
-  }, []);
+  }, [reportTrackCompletion]);
+
+  // Warm metadata for the next track in queue gently without competing with active stream
+  useEffect(() => {
+    if (!currentTrack || queue.length < 2) return;
+    const idx = queue.findIndex((t) => t.id === currentTrack.id);
+    if (idx < 0) return;
+    const nextIdx = (idx + 1) % queue.length;
+    const nextItem = queue[nextIdx];
+    if (!nextItem || nextItem.id === currentTrack.id || !nextItem.audio_url?.trim()) return;
+
+    const timer = window.setTimeout(() => {
+      try {
+        if (!prefetchAudioRef.current) {
+          prefetchAudioRef.current = new Audio();
+          prefetchAudioRef.current.preload = 'metadata';
+        }
+        const target = resolvePreferredMediaUrl(nextItem.audio_url);
+        if (prefetchAudioRef.current.getAttribute('data-target') !== target) {
+          prefetchAudioRef.current.setAttribute('data-target', target);
+          prefetchAudioRef.current.src = target;
+        }
+      } catch {}
+    }, 900);
+
+    return () => window.clearTimeout(timer);
+  }, [currentTrack, queue]);
 
   const playTrack = useCallback((track: Track, newQueue?: Track[]) => {
     if (!audioRef.current) return;
     const audio = audioRef.current;
+
+    if (proxyCleanupRef.current) {
+      proxyCleanupRef.current();
+      proxyCleanupRef.current = null;
+    }
 
     currentTrackRef.current = track;
     listenedSecondsRef.current = 0;
@@ -183,7 +262,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setIsVisible(true);
     setPlaybackError(null);
     setProgress(0);
-    setDuration(track.duration_seconds || 0);
+    setDuration(track.duration_seconds && track.duration_seconds > 0 ? track.duration_seconds : 0);
 
     if (newQueue && newQueue.length > 0) {
       setQueue(newQueue);
@@ -197,6 +276,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
 
     if (!track.audio_url || !track.audio_url.trim()) {
+      wantPlayRef.current = false;
       audio.pause();
       setIsPlaying(false);
       setIsLoadingAudio(false);
@@ -204,8 +284,24 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       return;
     }
 
+    const rawUrl = track.audio_url.trim();
+    const initialUrl = resolvePreferredMediaUrl(rawUrl);
+
+    wantPlayRef.current = true;
     setIsLoadingAudio(true);
-    audio.src = track.audio_url;
+
+    proxyCleanupRef.current = attachAudioProxyFallback(audio, rawUrl, {
+      stallTimeoutMs: 3500,
+      shouldResumeOnSwitch: () => wantPlayRef.current,
+      onFatalError: () => {
+        wantPlayRef.current = false;
+        setIsPlaying(false);
+        setIsLoadingAudio(false);
+        setPlaybackError('Audio file unavailable or failed to load');
+      },
+    });
+
+    audio.src = initialUrl;
     audio.volume = isMuted ? 0 : volume;
     audio
       .play()
@@ -214,15 +310,13 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         setIsLoadingAudio(false);
       })
       .catch((e: any) => {
-        setIsPlaying(false);
-        setIsLoadingAudio(false);
-        if (e?.name !== 'AbortError') {
-          console.warn('Playback error or blocked by policy', e);
-          setPlaybackError(
-            e?.name === 'NotAllowedError'
-              ? 'Press Play to start audio playback'
-              : 'Audio file unavailable or failed to load'
-          );
+        if (e?.name === 'AbortError') return;
+        // Let attachAudioProxyFallback finish switching if this is a network/decode failure
+        if (e?.name === 'NotAllowedError') {
+          wantPlayRef.current = false;
+          setIsPlaying(false);
+          setIsLoadingAudio(false);
+          setPlaybackError('Press Play to start audio playback');
         }
       });
   }, [isMuted, volume]);
@@ -230,9 +324,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const togglePlay = useCallback(() => {
     if (!audioRef.current || !currentTrack) return;
     if (isPlaying) {
+      wantPlayRef.current = false;
       audioRef.current.pause();
       setIsPlaying(false);
     } else {
+      wantPlayRef.current = true;
       setPlaybackError(null);
       audioRef.current
         .play()
@@ -241,6 +337,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           setIsLoadingAudio(false);
         })
         .catch(() => {
+          wantPlayRef.current = false;
           setIsPlaying(false);
           setPlaybackError('Audio file unavailable or failed to load');
         });
@@ -251,6 +348,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     if (queue.length === 0 || !currentTrack) return;
 
     if (repeatMode === 'one' && audioRef.current) {
+      wantPlayRef.current = true;
       audioRef.current.currentTime = 0;
       audioRef.current
         .play()
@@ -268,6 +366,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (repeatMode === 'all') {
         nextIndex = 0;
       } else {
+        wantPlayRef.current = false;
         setIsPlaying(false);
         return;
       }
@@ -301,11 +400,14 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const seek = useCallback((seconds: number) => {
     if (!audioRef.current || !Number.isFinite(seconds)) return;
-    const maxDur = Number.isFinite(audioRef.current.duration) ? audioRef.current.duration : duration;
+    const maxDur =
+      Number.isFinite(audioRef.current.duration) && audioRef.current.duration > 0
+        ? audioRef.current.duration
+        : durationRef.current;
     const clamped = Math.max(0, Math.min(seconds, maxDur || seconds));
     audioRef.current.currentTime = clamped;
     setProgress(clamped);
-  }, [duration]);
+  }, []);
 
   const setVolume = useCallback((val: number) => {
     const clamped = Math.max(0, Math.min(1, Number.isFinite(val) ? val : 0.8));
@@ -346,6 +448,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const clearPlaybackError = useCallback(() => setPlaybackError(null), []);
 
   const hidePlayer = useCallback(() => {
+    wantPlayRef.current = false;
     if (audioRef.current) {
       audioRef.current.pause();
     }
@@ -362,8 +465,6 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       isVisible,
       isLoadingAudio,
       playbackError,
-      progress,
-      duration,
       volume,
       isMuted,
       shuffle,
@@ -390,8 +491,6 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       isVisible,
       isLoadingAudio,
       playbackError,
-      progress,
-      duration,
       volume,
       isMuted,
       shuffle,
@@ -413,11 +512,16 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     ]
   );
 
+  const progressValue = useMemo(() => ({ progress, duration }), [progress, duration]);
+
   return (
     <PlayerContext.Provider value={contextValue}>
-      {children}
+      <PlayerProgressContext.Provider value={progressValue}>
+        {children}
+      </PlayerProgressContext.Provider>
     </PlayerContext.Provider>
   );
 };
 
 export const usePlayer = () => useContext(PlayerContext);
+export const usePlayerProgress = () => useContext(PlayerProgressContext);

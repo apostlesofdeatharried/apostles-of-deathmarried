@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, lazy, Suspense } from 'react';
 import { MotionConfig } from 'motion/react';
 import { I18nProvider, useI18n } from './context/I18nContext.js';
 import { AuthProvider, useAuth, authFetch } from './context/AuthContext.js';
@@ -16,13 +16,25 @@ import { IntroAnimation } from './components/IntroAnimation.js';
 import { AchievementToastContainer, dispatchAchievementUnlocked } from './components/AchievementToast.js';
 import { parseRoute, buildPath, safeJson, AppTab, ParsedRoute } from './utils/logic.js';
 
-import { HomeView } from './views/HomeView.js';
-import { ArchiveView } from './views/ArchiveView.js';
-import { GamesView } from './views/GamesView.js';
-import { CommunityView } from './views/CommunityView.js';
-import { CreationsView } from './views/CreationsView.js';
-import { ProfileView } from './views/ProfileView.js';
-import { AdminView } from './views/AdminView.js';
+const HomeView = lazy(() => import('./views/HomeView.js').then((m) => ({ default: m.HomeView })));
+const ArchiveView = lazy(() => import('./views/ArchiveView.js').then((m) => ({ default: m.ArchiveView })));
+const GamesView = lazy(() => import('./views/GamesView.js').then((m) => ({ default: m.GamesView })));
+const CommunityView = lazy(() => import('./views/CommunityView.js').then((m) => ({ default: m.CommunityView })));
+const CreationsView = lazy(() => import('./views/CreationsView.js').then((m) => ({ default: m.CreationsView })));
+const ProfileView = lazy(() => import('./views/ProfileView.js').then((m) => ({ default: m.ProfileView })));
+const AdminView = lazy(() => import('./views/AdminView.js').then((m) => ({ default: m.AdminView })));
+
+const ViewSkeleton: React.FC = () => (
+  <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-12 space-y-6 animate-pulse" aria-busy="true">
+    <div className="h-8 w-56 max-w-full rounded bg-white/[0.05]" />
+    <div className="h-4 w-80 max-w-full rounded bg-white/[0.04]" />
+    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5 pt-4">
+      <div className="h-56 rounded-lg border border-white/[0.06] bg-[#100f14]" />
+      <div className="h-56 rounded-lg border border-white/[0.06] bg-[#100f14] hidden sm:block" />
+      <div className="h-56 rounded-lg border border-white/[0.06] bg-[#100f14] hidden lg:block" />
+    </div>
+  </div>
+);
 
 const TAB_TITLES: Record<AppTab, string> = {
   home: 'apostles of deathmarried',
@@ -217,7 +229,17 @@ function MainApp() {
   };
 
   return (
-    <div className="min-h-dvh bg-[#08080a] text-[#ded9d2] flex flex-col font-sans selection:bg-[#4d161f] selection:text-[#f7f4ee] relative overflow-x-hidden">
+    <div className="min-h-dvh bg-[#060608] text-[#ded9d2] flex flex-col font-sans selection:bg-[#4d161f] selection:text-[#f7f4ee] relative overflow-x-clip">
+      {/* Global Deep Obsidian & Wine-Crimson Atmospheric Layer + Ultra-Light Film Grain */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0 z-0 bg-[radial-gradient(ellipse_75%_45%_at_50%_0%,rgba(94,24,35,0.16)_0%,rgba(14,12,18,0.12)_48%,transparent_80%),radial-gradient(ellipse_60%_40%_at_50%_100%,rgba(66,15,24,0.14)_0%,transparent_75%)]"
+      />
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0 z-[1] aod-film-grain opacity-[0.036] mix-blend-screen"
+      />
+
       {/* Short cinematic prologue running on initial home load */}
       {!introSeen && <IntroAnimation onComplete={handleIntroComplete} />}
 
@@ -225,9 +247,9 @@ function MainApp() {
       <Navbar currentTab={showNotFound ? '' : route.tab} onSelectTab={(tab) => navigate(tab)} />
 
       {/* Active Tab View or 404 */}
-      <main className={`flex-1 ${playerVisible ? 'pb-32 sm:pb-28' : 'pb-16 sm:pb-24'}`}>
+      <main className={`relative z-10 flex-1 ${playerVisible ? 'pb-32 sm:pb-28' : 'pb-12 sm:pb-16'}`}>
         {showNotFound ? (
-          <div className="max-w-2xl mx-auto px-6 py-28 text-center">
+          <div className="max-w-2xl mx-auto px-6 py-28 text-center aod-tab-enter">
             <p className="text-[11px] font-ui uppercase tracking-[0.35em] text-[#8c857b] mb-3">404</p>
             <h1 className="font-display text-3xl sm:text-5xl text-[#f0ede6] tracking-[0.12em] uppercase mb-4">
               {t('notFoundTitle')}
@@ -238,21 +260,23 @@ function MainApp() {
             <button
               type="button"
               onClick={() => navigate('home')}
-              className="px-6 py-3 bg-[#f0ede6] hover:bg-white text-[#08080a] text-xs uppercase tracking-[0.22em] font-semibold transition-colors cursor-pointer"
+              className="aod-crimson-sheen px-6 py-3 min-h-[44px] bg-[#f0ede6] hover:bg-white text-[#08080a] text-xs uppercase tracking-[0.22em] font-semibold transition-colors cursor-pointer"
             >
               {t('returnHome')}
             </button>
           </div>
         ) : (
-          <>
-            {route.tab === 'home' && <HomeView onNavigate={(tab) => navigate(tab)} />}
-            {route.tab === 'archive' && <ArchiveView />}
-            {route.tab === 'games' && <GamesView />}
-            {route.tab === 'community' && <CommunityView />}
-            {route.tab === 'creations' && <CreationsView />}
-            {route.tab === 'profile' && <ProfileView targetNickname={route.profileNickname} />}
-            {route.tab === 'admin' && isAdminOrMod && <AdminView />}
-          </>
+          <div key={route.tab} className="aod-tab-enter">
+            <Suspense fallback={<ViewSkeleton />}>
+              {route.tab === 'home' && <HomeView onNavigate={(tab) => navigate(tab)} />}
+              {route.tab === 'archive' && <ArchiveView />}
+              {route.tab === 'games' && <GamesView />}
+              {route.tab === 'community' && <CommunityView />}
+              {route.tab === 'creations' && <CreationsView />}
+              {route.tab === 'profile' && <ProfileView targetNickname={route.profileNickname} />}
+              {route.tab === 'admin' && isAdminOrMod && <AdminView />}
+            </Suspense>
+          </div>
         )}
       </main>
 

@@ -6,6 +6,7 @@ import { dispatchAchievementUnlocked } from './AchievementToast.js';
 import { safeJson } from '../utils/logic.js';
 import { formatHandle, renderEquippedBadge, renderEquippedTitle } from '../utils/cosmetics.js';
 import { NotificationCenter } from './NotificationCenter.js';
+import { ProxiedImage } from './ProxiedMedia.js';
 import { Menu, X, Shield, User, LogOut, ChevronDown, ShoppingBag } from 'lucide-react';
 
 interface NavbarProps {
@@ -97,19 +98,21 @@ export const Navbar: React.FC<NavbarProps> = ({ currentTab, onSelectTab }) => {
     <>
       <ShopModal isOpen={shopOpen} onClose={closeShop} />
 
-      <header className="sticky top-0 z-40 w-full bg-[#08080a]/92 backdrop-blur-md border-b border-white/[0.06] transition-colors">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
+      <header className="sticky top-0 z-40 w-full aod-liquid-glass-bar border-b border-white/[0.09] transition-colors">
+        <div className="max-w-7xl 2xl:max-w-[1480px] mx-auto px-3 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-2 sm:gap-4">
           {/* Brand Logo & Desktop Navigation */}
-          <div className="flex items-center gap-4 2xl:gap-7 shrink-0">
+          <div className="flex items-center gap-3 sm:gap-4 2xl:gap-7 min-w-0 shrink">
             <button
               onClick={() => handleTabClick('home')}
-              className="flex items-center gap-2.5 shrink-0 group text-left focus:outline-none cursor-pointer whitespace-nowrap"
+              className="flex items-center gap-2 sm:gap-2.5 min-w-0 shrink group text-left focus:outline-none cursor-pointer whitespace-nowrap"
               aria-label="Apostles of deathmarried home"
             >
               <div
                 onClick={handleRoseClick}
                 className={`relative w-8 h-8 rounded-full overflow-hidden border transition-all duration-200 shrink-0 ${
-                  rosePulse ? 'scale-115 border-[#c96075]' : 'border-white/[0.12] group-hover:border-white/40'
+                  rosePulse
+                    ? 'scale-115 border-[#c96075] shadow-[0_0_16px_rgba(201,96,117,0.45)]'
+                    : 'border-white/[0.14] group-hover:border-[#9e283b]/70 group-hover:shadow-[0_0_12px_rgba(130,28,44,0.28)]'
                 }`}
               >
                 <img
@@ -119,7 +122,7 @@ export const Navbar: React.FC<NavbarProps> = ({ currentTab, onSelectTab }) => {
                   className="w-full h-full object-cover scale-105 group-hover:scale-115 transition-transform duration-500"
                 />
               </div>
-              <span className="font-display text-xs xl:text-[13px] tracking-[0.09em] 2xl:tracking-[0.14em] text-[#f2eee9] group-hover:text-white transition-colors uppercase font-light truncate max-w-[170px] sm:max-w-none">
+              <span className="font-display text-[11px] sm:text-xs xl:text-[13px] tracking-[0.07em] sm:tracking-[0.09em] 2xl:tracking-[0.14em] text-[#f2eee9] group-hover:text-white transition-colors uppercase font-light truncate max-w-[130px] min-[380px]:max-w-[180px] sm:max-w-none">
                 Apostles of deathmarried
               </span>
             </button>
@@ -133,13 +136,16 @@ export const Navbar: React.FC<NavbarProps> = ({ currentTab, onSelectTab }) => {
                     key={item.id}
                     onClick={() => handleTabClick(item.id)}
                     aria-current={isActive ? 'page' : undefined}
-                    className={`text-[11px] tracking-[0.09em] 2xl:tracking-[0.12em] uppercase transition-colors relative py-1 cursor-pointer font-sans whitespace-nowrap shrink-0 ${
+                    className={`text-[11px] tracking-[0.09em] 2xl:tracking-[0.12em] uppercase transition-colors relative py-1.5 cursor-pointer font-sans whitespace-nowrap shrink-0 ${
                       isActive ? 'text-[#f2eee9] font-medium' : 'text-[#8e877e] hover:text-[#ded8ce]'
                     }`}
                   >
                     {item.label}
                     {isActive && (
-                      <span className="absolute bottom-0 left-0 w-full h-[1px] bg-[#ded8ce]" />
+                      <span
+                        aria-hidden="true"
+                        className="absolute bottom-0 inset-x-0 h-[1.5px] bg-gradient-to-r from-transparent via-[#c94a5e] to-transparent shadow-[0_0_8px_rgba(168,43,62,0.55)]"
+                      />
                     )}
                   </button>
                 );
@@ -149,7 +155,7 @@ export const Navbar: React.FC<NavbarProps> = ({ currentTab, onSelectTab }) => {
                 <button
                   onClick={() => handleTabClick('admin')}
                   aria-current={currentTab === 'admin' ? 'page' : undefined}
-                  className={`flex items-center gap-1.5 text-[11px] tracking-[0.09em] 2xl:tracking-[0.12em] uppercase transition-colors relative py-1 cursor-pointer font-sans whitespace-nowrap shrink-0 ${
+                  className={`flex items-center gap-1.5 text-[11px] tracking-[0.09em] 2xl:tracking-[0.12em] uppercase transition-colors relative py-1.5 cursor-pointer font-sans whitespace-nowrap shrink-0 ${
                     currentTab === 'admin'
                       ? 'text-[#e8909c] font-medium'
                       : 'text-[#c49298] hover:text-[#f2eee9]'
@@ -159,7 +165,10 @@ export const Navbar: React.FC<NavbarProps> = ({ currentTab, onSelectTab }) => {
                   <Shield className="w-3.5 h-3.5 text-[#821c2c] shrink-0" />
                   <span>{t('navAdmin')}</span>
                   {currentTab === 'admin' && (
-                    <span className="absolute bottom-0 left-0 w-full h-[1px] bg-[#e8909c]" />
+                    <span
+                      aria-hidden="true"
+                      className="absolute bottom-0 inset-x-0 h-[1.5px] bg-gradient-to-r from-transparent via-[#e8909c] to-transparent"
+                    />
                   )}
                 </button>
               )}
@@ -171,10 +180,10 @@ export const Navbar: React.FC<NavbarProps> = ({ currentTab, onSelectTab }) => {
             {/* Quick XP Shop button */}
             <button
               onClick={() => setShopOpen(true)}
-              className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[11px] font-mono text-[#ded8ce] hover:text-white transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              className="aod-crimson-sheen flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/[0.05] hover:bg-[#5a1622]/35 border border-white/[0.1] hover:border-[#9e283b]/55 text-[11px] font-mono text-[#ded8ce] hover:text-white transition-colors cursor-pointer whitespace-nowrap shrink-0"
               title={t('navShop')}
             >
-              <ShoppingBag className="w-3.5 h-3.5 text-[#821c2c] shrink-0" />
+              <ShoppingBag className="w-3.5 h-3.5 text-[#a82b3e] shrink-0" />
               <span>{t('navShop')}</span>
             </button>
 
@@ -211,8 +220,9 @@ export const Navbar: React.FC<NavbarProps> = ({ currentTab, onSelectTab }) => {
                   aria-label="User profile menu"
                 >
                   <div className={`w-6 h-6 rounded-full overflow-hidden bg-black ${user.equipped_frame || 'border border-white/10'}`}>
-                    <img
-                      src={user.avatar_url || '/assets/aistudio/photo_2026-09-21_19-56-44_8c854c0f.jpg'}
+                    <ProxiedImage
+                      src={user.avatar_url}
+                      fallbackSrc="/assets/aistudio/photo_2026-09-21_19-56-44_8c854c0f.jpg"
                       alt={user.nickname}
                       loading="lazy"
                       className="w-full h-full object-cover"
@@ -228,7 +238,7 @@ export const Navbar: React.FC<NavbarProps> = ({ currentTab, onSelectTab }) => {
                 </button>
 
                 {userDropdownOpen && (
-                  <div className="absolute right-0 mt-2 w-56 bg-[#121115] border border-white/[0.08] rounded-xl shadow-2xl py-1 z-50 font-sans">
+                  <div className="absolute right-0 mt-2 w-56 aod-liquid-glass-modal border border-white/[0.11] rounded-xl py-1 z-50 font-sans aod-modal-panel">
                     <div className="px-3 py-2.5 border-b border-white/[0.06] space-y-1">
                       <div className="flex items-center gap-1.5">
                         <span className={`text-xs font-medium truncate ${user.equipped_name_style || 'text-white'}`}>
@@ -299,11 +309,11 @@ export const Navbar: React.FC<NavbarProps> = ({ currentTab, onSelectTab }) => {
           </div>
 
           {/* Mobile menu trigger */}
-          <div className="flex xl:hidden items-center gap-2 shrink-0">
+          <div className="flex xl:hidden items-center gap-1 sm:gap-2 shrink-0">
             <NotificationCenter />
             <button
               onClick={() => setShopOpen(true)}
-              className="p-1.5 text-[#ded8ce] hover:text-white cursor-pointer"
+              className="p-2 min-w-[38px] min-h-[38px] flex items-center justify-center text-[#ded8ce] hover:text-white cursor-pointer"
               title={t('navShop')}
               aria-label={t('navShop')}
             >
@@ -311,13 +321,13 @@ export const Navbar: React.FC<NavbarProps> = ({ currentTab, onSelectTab }) => {
             </button>
             <button
               onClick={() => setLang(lang === 'ru' ? 'en' : 'ru')}
-              className="font-mono text-[10px] px-2 py-1 border border-white/[0.08] rounded text-[#8e877e]"
+              className="font-mono text-[10px] px-2 py-1.5 min-h-[34px] border border-white/[0.08] rounded text-[#8e877e] cursor-pointer"
             >
               {lang.toUpperCase()}
             </button>
             <button
               onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-              className="p-1.5 text-[#8e877e] hover:text-white focus:outline-none cursor-pointer"
+              className="p-2 min-w-[38px] min-h-[38px] flex items-center justify-center text-[#8e877e] hover:text-white focus:outline-none cursor-pointer"
               aria-label="Toggle mobile menu"
             >
               {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
@@ -327,7 +337,7 @@ export const Navbar: React.FC<NavbarProps> = ({ currentTab, onSelectTab }) => {
 
         {/* Mobile Drawer */}
         {mobileMenuOpen && (
-          <div className="xl:hidden bg-[#0c0b0e] border-b border-white/[0.08] px-4 pt-3 pb-6 space-y-2.5">
+          <div className="xl:hidden aod-liquid-glass-modal border-b border-white/[0.1] px-4 pt-3 pb-6 space-y-2.5 animate-fadeIn">
             {navItems.map((item) => (
               <button
                 key={item.id}

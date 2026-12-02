@@ -8,6 +8,7 @@ import {
 import { useAuth, authFetch } from '../context/AuthContext.js';
 import { safeJson } from '../utils/logic.js';
 import { dispatchAchievementUnlocked } from './AchievementToast.js';
+import { GothicCornerOrnaments } from './GothicOrnament.js';
 import {
   Download,
   Share2,
@@ -305,11 +306,12 @@ export const ShareCardModal: React.FC<ShareCardModalProps> = ({ isOpen, context,
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md max-h-[90dvh] rounded-xl border border-white/[0.12] bg-[#0e0d12] shadow-2xl overflow-hidden flex flex-col"
+        className="relative w-full max-w-md max-h-[90dvh] rounded-xl aod-liquid-glass-modal aod-modal-panel shadow-2xl overflow-hidden flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
+        <GothicCornerOrnaments variant="silver" />
         {/* Fixed Header */}
-        <div className="shrink-0 flex items-center justify-between px-4 sm:px-5 py-3 border-b border-white/[0.08] bg-[#131218]">
+        <div className="shrink-0 flex items-center justify-between px-4 sm:px-5 py-3 border-b border-white/[0.08] bg-[#131218]/75">
           <div className="min-w-0">
             <h2 className="font-display text-sm sm:text-base uppercase tracking-wider text-[#f2eee9] truncate">
               {iosFallbackDataUrl ? 'Сохранить в Фото' : 'Поделиться карточкой'}
