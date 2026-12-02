@@ -6,6 +6,7 @@ import { formatHandle, renderEquippedBadge, renderEquippedTitle } from '../utils
 import { dispatchAchievementUnlocked } from './AchievementToast.js';
 import { ProxiedImage } from './ProxiedMedia.js';
 import { RulesModal, hasAcceptedRules } from './RulesModal.js';
+import { ReactionBar } from './ReactionBar.js';
 import {
   MessageSquare,
   ChevronDown,
@@ -337,7 +338,8 @@ export const ReleaseComments: React.FC<ReleaseCommentsProps> = ({
                         {cm.content}
                       </p>
 
-                      <div className="pl-0 sm:pl-8 pt-0.5">
+                      <div className="pl-0 sm:pl-8 pt-1 flex flex-wrap items-center justify-between gap-2">
+                        <ReactionBar targetType="release_comment" targetId={cm.id} compact />
                         <button
                           type="button"
                           onClick={() => {
@@ -407,6 +409,9 @@ export const ReleaseComments: React.FC<ReleaseCommentsProps> = ({
                               <p className="text-xs text-[#ded8ce] leading-relaxed whitespace-pre-wrap break-words">
                                 {rep.content}
                               </p>
+                              <div className="pt-1">
+                                <ReactionBar targetType="release_comment" targetId={rep.id} compact />
+                              </div>
                             </div>
                           );
                         })}

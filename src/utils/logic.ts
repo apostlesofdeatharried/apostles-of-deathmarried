@@ -185,7 +185,7 @@ export async function safeJson<T = any>(res: Response, fallback: any = {}): Prom
   }
 }
 
-export type AppTab = 'home' | 'archive' | 'games' | 'community' | 'creations' | 'profile' | 'admin';
+export type AppTab = 'home' | 'archive' | 'reviews' | 'games' | 'community' | 'creations' | 'profile' | 'admin';
 
 export interface ParsedRoute {
   tab: AppTab;
@@ -195,6 +195,7 @@ export interface ParsedRoute {
 
 const VALID_TABS: ReadonlySet<string> = new Set([
   'archive',
+  'reviews',
   'games',
   'community',
   'creations',
@@ -568,6 +569,9 @@ const XP_SOURCE_LABELS_RU: Record<string, string> = {
   comment_create: 'Комментарий в сообществе',
   creation_upload: 'Публикация работы',
   meme_upload: 'Публикация мема',
+  review_rating: 'Оценка релиза',
+  review_text: 'Текстовая рецензия',
+  review_support: 'Поддержка рецензии',
   xp_rollback: 'Откат XP при удалении/отклонении',
   registration: 'Регистрация',
 };
@@ -594,6 +598,9 @@ const XP_SOURCE_LABELS_EN: Record<string, string> = {
   comment_create: 'Community Comment',
   creation_upload: 'Creation Published',
   meme_upload: 'Meme Published',
+  review_rating: 'Release Rating',
+  review_text: 'Written Review',
+  review_support: 'Review Appreciation',
   xp_rollback: 'XP Rollback (Deleted/Rejected)',
   registration: 'Registration',
 };
@@ -945,3 +952,268 @@ export async function fetchWithTimeout(
     if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
   }
 }
+
+// ============================================================================
+// STAGE 3: 90-POINT REVIEWS (RZT-STYLE) & UNIFIED 6-EMOJI REACTIONS
+// ============================================================================
+
+export const REACTION_EMOJIS = ['🩸', '🖤', '🔥', '💀', '🥀', '🎧'] as const;
+export type AllowedReactionEmoji = (typeof REACTION_EMOJIS)[number];
+
+export const REACTION_EMOJI_SET: ReadonlySet<string> = new Set(REACTION_EMOJIS);
+
+export const REACTION_TARGET_TYPES = [
+  'review',
+  'post',
+  'comment',
+  'release_comment',
+  'creation',
+  'news',
+] as const;
+export type AllowedReactionTargetType = (typeof REACTION_TARGET_TYPES)[number];
+
+export const REACTION_TARGET_TYPE_SET: ReadonlySet<string> = new Set(REACTION_TARGET_TYPES);
+
+export interface ReviewCriteriaDefinition {
+  key: 'c_lyrics' | 'c_structure' | 'c_sound' | 'c_charisma' | 'c_vibe';
+  label_ru: string;
+  label_en: string;
+  short_ru: string;
+  short_en: string;
+  desc_ru: string;
+  desc_en: string;
+  isMultiplier?: boolean;
+}
+
+export const REVIEW_CRITERIA: readonly ReviewCriteriaDefinition[] = [
+  {
+    key: 'c_lyrics',
+    label_ru: 'Текст и образы',
+    label_en: 'Lyrics & Imagery',
+    short_ru: 'Текст',
+    short_en: 'Lyrics',
+    desc_ru: 'Строчки, рифмы, смысл, глубина образов и детали',
+    desc_en: 'Lines, rhymes, meaning, imagery and lyrical detail',
+  },
+  {
+    key: 'c_structure',
+    label_ru: 'Структура и динамика',
+    label_en: 'Structure & Pacing',
+    short_ru: 'Структура',
+    short_en: 'Structure',
+    desc_ru: 'Как строится и держит релиз или трек, ритмика и развитие',
+    desc_en: 'Arrangement, pacing, rhythm and replay flow',
+  },
+  {
+    key: 'c_sound',
+    label_ru: 'Звук и реализация',
+    label_en: 'Sound & Execution',
+    short_ru: 'Звук',
+    short_en: 'Sound',
+    desc_ru: 'Бит, сведение, текстуры и попадание в стиль',
+    desc_en: 'Production, mixing, sonic texture and execution',
+  },
+  {
+    key: 'c_charisma',
+    label_ru: 'Харизма и подача',
+    label_en: 'Charisma & Delivery',
+    short_ru: 'Харизма',
+    short_en: 'Charisma',
+    desc_ru: 'Голос, эмоции, индивидуальность и узнаваемость',
+    desc_en: 'Vocal presence, emotion, identity and delivery',
+  },
+  {
+    key: 'c_vibe',
+    label_ru: 'Атмосфера / вайб',
+    label_en: 'Atmosphere / Vibe',
+    short_ru: 'Вайб',
+    short_en: 'Vibe',
+    desc_ru: 'Общее погружение, настроение и послевкусие (множитель балла)',
+    desc_en: 'Overall immersion, mood and aftertaste (score multiplier)',
+    isMultiplier: true,
+  },
+] as const;
+
+export interface ReviewCriteriaScores {
+  c_lyrics: number;
+  c_structure: number;
+  c_sound: number;
+  c_charisma: number;
+  c_vibe: number;
+}
+
+export function clampCriterionScore(value: unknown): number {
+  const num = Math.round(Number(value));
+  if (!Number.isFinite(num)) return 5;
+  return Math.min(10, Math.max(1, num));
+}
+
+/**
+ * Exact 90-point RZT-style rating formula:
+ * baseSum = c1 + c2 + c3 + c4 (4..40)
+ * multiplier = 1 + ((vibe - 1) / 9) * (34 / 56)
+ * totalScore = Math.round(baseSum * 1.4 * multiplier) -> 6..90 (90 when all 10s).
+ */
+export function calculateReviewScore(scores: ReviewCriteriaScores): {
+  c_lyrics: number;
+  c_structure: number;
+  c_sound: number;
+  c_charisma: number;
+  c_vibe: number;
+  baseSum: number;
+  multiplier: number;
+  totalScore: number;
+} {
+  const c_lyrics = clampCriterionScore(scores.c_lyrics);
+  const c_structure = clampCriterionScore(scores.c_structure);
+  const c_sound = clampCriterionScore(scores.c_sound);
+  const c_charisma = clampCriterionScore(scores.c_charisma);
+  const c_vibe = clampCriterionScore(scores.c_vibe);
+
+  const baseSum = c_lyrics + c_structure + c_sound + c_charisma;
+  const multiplier = 1 + ((c_vibe - 1) / 9) * (34 / 56);
+  const totalScore = Math.min(90, Math.max(6, Math.round(baseSum * 1.4 * multiplier)));
+
+  return {
+    c_lyrics,
+    c_structure,
+    c_sound,
+    c_charisma,
+    c_vibe,
+    baseSum,
+    multiplier,
+    totalScore,
+  };
+}
+
+export interface ReviewTextValidationResult {
+  isTextReview: boolean;
+  valid: boolean;
+  cleanedText: string;
+  meaningfulLength: number;
+  error?: string;
+}
+
+export const REVIEW_TEXT_MIN_CHARS = 150;
+export const REVIEW_TEXT_MAX_CHARS = 5000;
+
+/**
+ * Validates optional review text:
+ * - Empty text => valid quick rating (isTextReview = false)
+ * - Non-empty text => must have >= 150 meaningful chars, <= 5000 chars,
+ *   and pass anti-garbage / anti-repetition checks.
+ */
+export function validateReviewText(raw: unknown): ReviewTextValidationResult {
+  const cleanedText = String(raw ?? '')
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  if (!cleanedText) {
+    return {
+      isTextReview: false,
+      valid: true,
+      cleanedText: '',
+      meaningfulLength: 0,
+    };
+  }
+
+  const collapsed = cleanedText.replace(/\s+/g, ' ').trim();
+  const meaningfulLength = collapsed.length;
+
+  if (cleanedText.length > REVIEW_TEXT_MAX_CHARS) {
+    return {
+      isTextReview: true,
+      valid: false,
+      cleanedText,
+      meaningfulLength,
+      error: `Рецензия слишком длинная (максимум ${REVIEW_TEXT_MAX_CHARS} символов).`,
+    };
+  }
+
+  if (meaningfulLength < REVIEW_TEXT_MIN_CHARS) {
+    return {
+      isTextReview: true,
+      valid: false,
+      cleanedText,
+      meaningfulLength,
+      error: `Для текстовой рецензии нужно минимум ${REVIEW_TEXT_MIN_CHARS} осмысленных символов (сейчас ${meaningfulLength}). Либо очистите поле и отправьте быструю оценку.`,
+    };
+  }
+
+  // Reject excessive repeated single characters (e.g., "ааааааааа" or ".........")
+  if (/(.)\1{8,}/u.test(collapsed)) {
+    return {
+      isTextReview: true,
+      valid: false,
+      cleanedText,
+      meaningfulLength,
+      error: 'Текст содержит слишком много повторяющихся символов подряд. Напишите развёрнутое мнение.',
+    };
+  }
+
+  // Count actual letter/digit characters
+  const alphaNumMatches = collapsed.match(/[a-zA-Zа-яА-ЯёЁ0-9]/g) || [];
+  if (alphaNumMatches.length < 110) {
+    return {
+      isTextReview: true,
+      valid: false,
+      cleanedText,
+      meaningfulLength,
+      error: 'В тексте слишком мало осмысленных букв. Поделитесь реальными впечатлениями от релиза.',
+    };
+  }
+
+  // Check character diversity (reject gibberish like "abababab..." or "123123123...")
+  const uniqueChars = new Set(alphaNumMatches.map((c) => c.toLowerCase()));
+  if (uniqueChars.size < 10) {
+    return {
+      isTextReview: true,
+      valid: false,
+      cleanedText,
+      meaningfulLength,
+      error: 'Текст выглядит как набор повторяющихся символов. Опишите ваши впечатления подробнее.',
+    };
+  }
+
+  // Check word diversity (reject repeated single word spam like "топ топ топ...")
+  const words = (collapsed.toLowerCase().match(/[a-zA-Zа-яА-ЯёЁ0-9]{2,}/g) || []);
+  if (words.length < 15) {
+    return {
+      isTextReview: true,
+      valid: false,
+      cleanedText,
+      meaningfulLength,
+      error: 'Слишком мало слов для текстовой рецензии (нужно минимум 15 осмысленных слов).',
+    };
+  }
+
+  const wordFreq = new Map<string, number>();
+  let maxFreq = 0;
+  for (const w of words) {
+    const next = (wordFreq.get(w) || 0) + 1;
+    wordFreq.set(w, next);
+    if (next > maxFreq) maxFreq = next;
+  }
+
+  if (wordFreq.size < 10 || maxFreq / words.length > 0.35) {
+    return {
+      isTextReview: true,
+      valid: false,
+      cleanedText,
+      meaningfulLength,
+      error: 'Текст содержит слишком много повторов одних и тех же слов. Опишите релиз своими словами.',
+    };
+  }
+
+  return {
+    isTextReview: true,
+    valid: true,
+    cleanedText,
+    meaningfulLength,
+  };
+}
+

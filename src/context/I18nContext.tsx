@@ -24,6 +24,7 @@ const dictionary: Translations = {
   // Navigation
   navHome: { ru: 'ГЛАВНАЯ', en: 'HOME' },
   navArchive: { ru: 'АРХИВ', en: 'ARCHIVE' },
+  navReviews: { ru: 'РЕЦЕНЗИИ', en: 'REVIEWS' },
   navGames: { ru: 'ИГРЫ', en: 'GAMES' },
   navCommunity: { ru: 'СООБЩЕСТВО', en: 'COMMUNITY' },
   navCreations: { ru: 'ТВОРЧЕСТВО', en: 'CREATIONS' },
@@ -166,6 +167,7 @@ const dictionary: Translations = {
   tabOverview: { ru: 'Обзор', en: 'Overview' },
   tabPosts: { ru: 'Публикации', en: 'Discussions' },
   tabCreations: { ru: 'Творчество', en: 'Creations' },
+  tabReviews: { ru: 'Рецензии', en: 'Reviews' },
   tabAchievements: { ru: 'Достижения', en: 'Achievements' },
   tabCollection: { ru: 'Коллекция', en: 'Collection' },
   tabActivity: { ru: 'Активность', en: 'Activity' },

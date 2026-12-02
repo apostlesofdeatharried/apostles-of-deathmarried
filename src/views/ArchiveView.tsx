@@ -7,8 +7,10 @@ import { fetchWithTimeout, formatDuration, safeJson } from '../utils/logic.js';
 import { CoverArt } from '../components/CoverArt.js';
 import { ReleaseComments } from '../components/ReleaseComments.js';
 import { ShareCardModal } from '../components/ShareCardModal.js';
+import { ReviewEditorModal, ReviewEditorTarget } from '../components/ReviewEditorModal.js';
 import { dispatchAchievementUnlocked } from '../components/AchievementToast.js';
 import { GothicCornerOrnaments, GothicSectionDivider } from '../components/GothicOrnament.js';
+import { getScoreVisualStyle } from '../utils/reviewTheme.js';
 import type { ShareCardContext } from '../utils/shareCardGenerator.js';
 import {
   Play,
@@ -24,6 +26,7 @@ import {
   Share2,
   AlertCircle,
   RotateCcw,
+  Star,
 } from 'lucide-react';
 
 const ARCHIVE_CACHE_TTL_MS = 60000;
@@ -39,12 +42,16 @@ const AlbumTrackRow = React.memo<{
   isCurrent: boolean;
   onPlay: () => void;
   onViewLyrics: () => void;
+  onRate: () => void;
   playLabel: string;
   streamLabel: string;
   streamOnlyLabel: string;
   lyricsLabel: string;
-}>(({ track, index, isCurrent, onPlay, onViewLyrics, playLabel, streamLabel, streamOnlyLabel, lyricsLabel }) => {
+  rateLabel: string;
+}>(({ track, index, isCurrent, onPlay, onViewLyrics, onRate, playLabel, streamLabel, streamOnlyLabel, lyricsLabel, rateLabel }) => {
   const hasAudio = track.has_local_audio || Boolean(track.audio_url && track.audio_url.trim().length > 0);
+  const trRating = track.rating_summary;
+  const trStyle = trRating && trRating.ratings_count > 0 ? getScoreVisualStyle(trRating.avg_score) : null;
 
   return (
     <div
@@ -90,7 +97,24 @@ const AlbumTrackRow = React.memo<{
         </div>
       </div>
 
-      <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+      <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+        {trStyle && trRating && (
+          <span
+            title={`${trRating.avg_score}/90 (${trRating.ratings_count})`}
+            className={`font-mono text-[10px] font-semibold px-2 py-0.5 rounded border tabular-nums ${trStyle.badgeClass}`}
+          >
+            {trRating.avg_score}/90
+          </span>
+        )}
+        <button
+          type="button"
+          onClick={onRate}
+          className="inline-flex items-center gap-1 font-mono text-[10px] uppercase text-[#e4a4ad] hover:text-white px-2 py-1.5 rounded border border-[#821c2c]/45 bg-[#200c11]/70 hover:bg-[#5a1622]/75 transition-colors cursor-pointer"
+          title={rateLabel}
+        >
+          <Star className="w-3 h-3" />
+          <span className="hidden sm:inline">{rateLabel}</span>
+        </button>
         {track.lyrics && (
           <button
             onClick={onViewLyrics}
@@ -99,7 +123,7 @@ const AlbumTrackRow = React.memo<{
             {lyricsLabel}
           </button>
         )}
-        <span className="font-mono text-xs text-ash/70 tabular-nums">
+        <span className="font-mono text-xs text-ash/70 tabular-nums hidden min-[400px]:inline">
           {formatDuration(track.duration_seconds)}
         </span>
       </div>
@@ -203,6 +227,7 @@ export const ArchiveView: React.FC = () => {
   // Interactive lyric quote selection (1-4 lines) & Share Card modal
   const [selectedLyricIndices, setSelectedLyricIndices] = useState<number[]>([]);
   const [shareContext, setShareContext] = useState<ShareCardContext | null>(null);
+  const [reviewModalTarget, setReviewModalTarget] = useState<ReviewEditorTarget | null>(null);
 
   const fetchArchive = useCallback(async (force = false) => {
     if (!force && archiveCache && Date.now() - archiveCache.fetchedAt < ARCHIVE_CACHE_TTL_MS) {
@@ -229,6 +254,8 @@ export const ArchiveView: React.FC = () => {
       archiveCache = { albums: nextAlbums, singles: nextSingles, fetchedAt: Date.now() };
       setAlbums(nextAlbums);
       setSingles(nextSingles);
+      setSelectedAlbum((prev) => (prev ? nextAlbums.find((a) => a.id === prev.id) || prev : null));
+      setSelectedSingle((prev) => (prev ? nextSingles.find((s) => s.id === prev.id) || prev : null));
     } catch (e: any) {
       console.error('Failed to load archive', e);
       if (!archiveCache) {
@@ -630,6 +657,34 @@ export const ArchiveView: React.FC = () => {
 
               <StreamingBadges links={selectedAlbum.streaming_links} titleLabel={t('streamingPlatforms')} />
 
+              {/* Community 90-point Rating Summary for Album */}
+              {selectedAlbum.rating_summary &&
+                (selectedAlbum.rating_summary.ratings_count > 0 ||
+                  (selectedAlbum.rating_summary.tracks_ratings_count ?? 0) > 0) && (
+                  <div className="flex flex-wrap items-center justify-center md:justify-start gap-2 pt-1 font-mono text-[11px]">
+                    {selectedAlbum.rating_summary.ratings_count > 0 && (() => {
+                      const st = getScoreVisualStyle(selectedAlbum.rating_summary!.avg_score);
+                      return (
+                        <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border tabular-nums ${st.badgeClass}`}>
+                          <Star className="w-3 h-3 fill-current" />
+                          <strong>{selectedAlbum.rating_summary!.avg_score}/90</strong>
+                          <span className="opacity-75">
+                            ({selectedAlbum.rating_summary!.ratings_count}{' '}
+                            {lang === 'ru' ? 'оцен.' : 'ratings'})
+                          </span>
+                        </span>
+                      );
+                    })()}
+                    {selectedAlbum.rating_summary.tracks_avg_score != null &&
+                      (selectedAlbum.rating_summary.tracks_ratings_count ?? 0) > 0 && (
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-white/[0.1] bg-black/40 text-bone/90 tabular-nums">
+                          <span>{lang === 'ru' ? 'По трекам:' : 'By tracks:'}</span>
+                          <strong className="text-white">{selectedAlbum.rating_summary.tracks_avg_score}/90</strong>
+                        </span>
+                      )}
+                  </div>
+                )}
+
               <div className="pt-2 flex flex-wrap items-center justify-center md:justify-start gap-3">
                 <button
                   onClick={() => handlePlayAlbum(selectedAlbum)}
@@ -637,6 +692,24 @@ export const ArchiveView: React.FC = () => {
                 >
                   <Play className="w-3.5 h-3.5 fill-current" />
                   {t('playAll')}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    setReviewModalTarget({
+                      target_type: 'album',
+                      target_id: selectedAlbum.id,
+                      title: selectedAlbum.title,
+                      subtitle: `${selectedAlbum.format_type === 'ep' ? 'EP' : 'Альбом'} · ${selectedAlbum.release_year}`,
+                      cover_url: selectedAlbum.cover_url,
+                      release_year: selectedAlbum.release_year,
+                    })
+                  }
+                  className="inline-flex items-center gap-2 font-mono text-[11px] tracking-[0.15em] uppercase px-5 py-2.5 bg-white/[0.06] hover:bg-white/[0.12] text-ivory border border-white/[0.14] hover:border-[#a82b3e]/60 rounded-lg transition-all cursor-pointer"
+                >
+                  <Star className="w-3.5 h-3.5 text-[#e8909c]" />
+                  <span>{lang === 'ru' ? 'Оценить релиз' : 'Rate Release'}</span>
                 </button>
               </div>
             </div>
@@ -664,10 +737,21 @@ export const ArchiveView: React.FC = () => {
                     isCurrent={currentTrack?.id === trk.id}
                     onPlay={() => handlePlayTrack(trk, selectedAlbum)}
                     onViewLyrics={() => setSelectedLyricsTrack(trk)}
+                    onRate={() =>
+                      setReviewModalTarget({
+                        target_type: 'track',
+                        target_id: trk.id,
+                        title: trk.title,
+                        subtitle: `${selectedAlbum.title} · #${trk.track_number || idx + 1}`,
+                        cover_url: selectedAlbum.cover_url,
+                        release_year: selectedAlbum.release_year,
+                      })
+                    }
                     playLabel={t('playTrack')}
                     streamLabel={t('streamTrack')}
                     streamOnlyLabel={t('playerStreamOnly')}
                     lyricsLabel={t('viewLyrics')}
+                    rateLabel={lang === 'ru' ? 'Оценить' : 'Rate'}
                   />
                 ))
               ) : (
@@ -815,9 +899,35 @@ export const ArchiveView: React.FC = () => {
 
                       <StreamingBadges links={album.streaming_links} compact />
 
-                      <div className="flex items-center justify-between font-mono text-[10px] text-ash/60 pt-2 border-t border-white/[0.04]">
-                        <span>{album.track_count || album.tracks?.length || 0} {t('tracksCount')}</span>
-                        <span>{formatDuration(album.duration_seconds)}</span>
+                      <div className="flex items-center justify-between gap-2 font-mono text-[10px] text-ash/70 pt-2 border-t border-white/[0.04]">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span>{album.track_count || album.tracks?.length || 0} {t('tracksCount')}</span>
+                          {album.rating_summary && album.rating_summary.ratings_count > 0 && (
+                            <span
+                              className={`px-1.5 py-0.5 rounded border font-semibold tabular-nums ${getScoreVisualStyle(album.rating_summary.avg_score).badgeClass}`}
+                            >
+                              {album.rating_summary.avg_score}/90
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setReviewModalTarget({
+                              target_type: 'album',
+                              target_id: album.id,
+                              title: album.title,
+                              subtitle: `Альбом · ${album.release_year}`,
+                              cover_url: album.cover_url,
+                              release_year: album.release_year,
+                            });
+                          }}
+                          className="inline-flex items-center gap-1 text-[#e4a4ad] hover:text-white px-2 py-1 rounded border border-[#821c2c]/45 bg-[#200c11]/70 hover:bg-[#5a1622]/75 uppercase cursor-pointer shrink-0"
+                        >
+                          <Star className="w-2.5 h-2.5" />
+                          <span>{lang === 'ru' ? 'Оценить' : 'Rate'}</span>
+                        </button>
                       </div>
                     </div>
                   </div>
@@ -881,9 +991,35 @@ export const ArchiveView: React.FC = () => {
 
                       <StreamingBadges links={ep.streaming_links} compact />
 
-                      <div className="flex items-center justify-between font-mono text-[10px] text-ash/60 pt-2 border-t border-white/[0.04]">
-                        <span>{ep.track_count || ep.tracks?.length || 0} {t('tracksCount')}</span>
-                        <span>{formatDuration(ep.duration_seconds)}</span>
+                      <div className="flex items-center justify-between gap-2 font-mono text-[10px] text-ash/70 pt-2 border-t border-white/[0.04]">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span>{ep.track_count || ep.tracks?.length || 0} {t('tracksCount')}</span>
+                          {ep.rating_summary && ep.rating_summary.ratings_count > 0 && (
+                            <span
+                              className={`px-1.5 py-0.5 rounded border font-semibold tabular-nums ${getScoreVisualStyle(ep.rating_summary.avg_score).badgeClass}`}
+                            >
+                              {ep.rating_summary.avg_score}/90
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setReviewModalTarget({
+                              target_type: 'album',
+                              target_id: ep.id,
+                              title: ep.title,
+                              subtitle: `EP · ${ep.release_year}`,
+                              cover_url: ep.cover_url,
+                              release_year: ep.release_year,
+                            });
+                          }}
+                          className="inline-flex items-center gap-1 text-[#e4a4ad] hover:text-white px-2 py-1 rounded border border-[#821c2c]/45 bg-[#200c11]/70 hover:bg-[#5a1622]/75 uppercase cursor-pointer shrink-0"
+                        >
+                          <Star className="w-2.5 h-2.5" />
+                          <span>{lang === 'ru' ? 'Оценить' : 'Rate'}</span>
+                        </button>
                       </div>
                     </div>
                   </div>
@@ -950,8 +1086,37 @@ export const ArchiveView: React.FC = () => {
                         </div>
                       </div>
 
-                      <div className="pt-2 border-t border-white/[0.04]">
-                        <StreamingBadges links={single.streaming_links} compact />
+                      <div className="pt-2 border-t border-white/[0.04] flex items-center justify-between gap-2 flex-wrap">
+                        <div className="min-w-0">
+                          <StreamingBadges links={single.streaming_links} compact />
+                        </div>
+                        <div className="flex items-center gap-1.5 ml-auto shrink-0 font-mono text-[10px]">
+                          {single.rating_summary && single.rating_summary.ratings_count > 0 && (
+                            <span
+                              className={`px-1.5 py-0.5 rounded border font-semibold tabular-nums ${getScoreVisualStyle(single.rating_summary.avg_score).badgeClass}`}
+                            >
+                              {single.rating_summary.avg_score}/90
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setReviewModalTarget({
+                                target_type: 'single',
+                                target_id: single.id,
+                                title: single.title,
+                                subtitle: `Сингл · ${single.release_year}`,
+                                cover_url: single.cover_url,
+                                release_year: single.release_year,
+                              });
+                            }}
+                            className="inline-flex items-center gap-1 text-[#e4a4ad] hover:text-white px-2 py-1 rounded border border-[#821c2c]/45 bg-[#200c11]/70 hover:bg-[#5a1622]/75 uppercase cursor-pointer"
+                          >
+                            <Star className="w-2.5 h-2.5" />
+                            <span>{lang === 'ru' ? 'Оценить' : 'Rate'}</span>
+                          </button>
+                        </div>
                       </div>
                     </div>
                   );
@@ -1003,12 +1168,27 @@ export const ArchiveView: React.FC = () => {
                 </p>
               )}
 
-              {/* Playback action */}
-              <div className="pt-2 flex justify-center">
+              {/* Community Rating & Playback action */}
+              {selectedSingle.rating_summary && selectedSingle.rating_summary.ratings_count > 0 && (
+                <div className="flex justify-center">
+                  <span
+                    className={`inline-flex items-center gap-1.5 font-mono text-[11px] px-3 py-1 rounded border tabular-nums ${getScoreVisualStyle(selectedSingle.rating_summary.avg_score).badgeClass}`}
+                  >
+                    <Star className="w-3 h-3 fill-current" />
+                    <strong>{selectedSingle.rating_summary.avg_score}/90</strong>
+                    <span className="opacity-75">
+                      ({selectedSingle.rating_summary.ratings_count}{' '}
+                      {lang === 'ru' ? 'оцен.' : 'ratings'})
+                    </span>
+                  </span>
+                </div>
+              )}
+
+              <div className="pt-2 flex flex-wrap items-center justify-center gap-2.5">
                 {selectedSingle.has_local_audio || (selectedSingle.audio_url && selectedSingle.audio_url.trim().length > 0) ? (
                   <button
                     onClick={() => handlePlaySingle(selectedSingle)}
-                    className="inline-flex items-center gap-2 font-mono text-xs uppercase tracking-widest px-6 py-2.5 rounded bg-white/[0.1] hover:bg-white/[0.18] text-white border border-white/20 transition-all cursor-pointer"
+                    className="inline-flex items-center gap-2 font-mono text-xs uppercase tracking-widest px-5 py-2.5 rounded bg-white/[0.1] hover:bg-white/[0.18] text-white border border-white/20 transition-all cursor-pointer"
                   >
                     <Play className="w-3.5 h-3.5 fill-current" />
                     <span>{t('playTrack')}</span>
@@ -1020,6 +1200,24 @@ export const ArchiveView: React.FC = () => {
                     </span>
                   </div>
                 )}
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    setReviewModalTarget({
+                      target_type: 'single',
+                      target_id: selectedSingle.id,
+                      title: selectedSingle.title,
+                      subtitle: `Сингл · ${selectedSingle.release_year}`,
+                      cover_url: selectedSingle.cover_url,
+                      release_year: selectedSingle.release_year,
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 font-mono text-xs uppercase tracking-wider px-4 py-2.5 rounded bg-[#5a1622]/75 hover:bg-[#721b2b] text-ivory border border-[#a82b3e]/70 transition-all cursor-pointer"
+                >
+                  <Star className="w-3.5 h-3.5" />
+                  <span>{lang === 'ru' ? 'Оценить' : 'Rate'}</span>
+                </button>
               </div>
 
               {/* Streaming Links */}
@@ -1253,6 +1451,18 @@ export const ArchiveView: React.FC = () => {
         isOpen={shareContext !== null}
         context={shareContext}
         onClose={() => setShareContext(null)}
+      />
+
+      {/* 90-Point Rating & Review Editor Modal */}
+      <ReviewEditorModal
+        isOpen={reviewModalTarget !== null}
+        onClose={() => setReviewModalTarget(null)}
+        initialTarget={reviewModalTarget}
+        onSaved={() => {
+          invalidateArchiveCache();
+          fetchArchive(true);
+          refresh().catch(() => {});
+        }}
       />
     </div>
   );

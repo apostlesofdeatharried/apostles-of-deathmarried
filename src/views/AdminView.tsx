@@ -19,6 +19,8 @@ import { AdminQuizTab } from '../components/admin/AdminQuizTab.js';
 import { AdminPromosTab, AdminShopTab } from '../components/admin/AdminShopPromoTab.js';
 import { AdminNewsTab, AdminRulesTab } from '../components/admin/AdminRulesNewsTab.js';
 import { AdminCommentsSubtab } from '../components/admin/AdminCommentsSubtab.js';
+import { AdminReviewsModerationTab } from '../components/admin/AdminReviewsModerationTab.js';
+import type { ReviewItem } from '../types/index.js';
 import {
   Shield,
   Users,
@@ -58,6 +60,7 @@ import {
   BookOpen,
   MessageSquare,
   Store,
+  Star,
 } from 'lucide-react';
 
 interface DeleteModalState {
@@ -133,8 +136,9 @@ export const AdminView: React.FC = () => {
   const [lbLoading, setLbLoading] = useState(false);
   const [allPostsList, setAllPostsList] = useState<any[]>([]);
   const [allCreationsList, setAllCreationsList] = useState<any[]>([]);
+  const [allReviewsList, setAllReviewsList] = useState<ReviewItem[]>([]);
   const [reportsList, setReportsList] = useState<any[]>([]);
-  const [moderationSection, setModerationSection] = useState<'posts' | 'creations' | 'comments' | 'reports'>('posts');
+  const [moderationSection, setModerationSection] = useState<'posts' | 'creations' | 'reviews' | 'comments' | 'reports'>('posts');
   const [moderationStatusFilter, setModerationStatusFilter] = useState<'pending' | 'all'>('pending');
   const [creationCategoryOverrides, setCreationCategoryOverrides] = useState<Record<string, 'art' | 'meme'>>({});
   const [loading, setLoading] = useState(true);
@@ -429,9 +433,10 @@ export const AdminView: React.FC = () => {
       const noStoreInit: RequestInit = { cache: 'no-store' };
       const adminFlag = user?.role_id === 'admin';
 
-      const [resPosts, resCreations, resReports, resHealth] = await Promise.all([
+      const [resPosts, resCreations, resReviews, resReports, resHealth] = await Promise.all([
         authFetch('/api/community/posts?status=all', noStoreInit),
         authFetch('/api/creations?status=all', noStoreInit),
+        authFetch('/api/admin/moderation/reviews?status=all', noStoreInit),
         authFetch('/api/admin/reports', noStoreInit),
         fetch('/api/health', noStoreInit),
       ]);
@@ -439,6 +444,7 @@ export const AdminView: React.FC = () => {
 
       if (resPosts.ok) setAllPostsList((await safeJson<any>(resPosts, {})).posts || []);
       if (resCreations.ok) setAllCreationsList((await safeJson<any>(resCreations, {})).creations || []);
+      if (resReviews.ok) setAllReviewsList((await safeJson<any>(resReviews, {})).reviews || []);
       if (resReports.ok) setReportsList((await safeJson<any>(resReports, {})).reports || []);
       if (resHealth.ok) setHealthStatus(await safeJson<any>(resHealth, null));
 
@@ -523,6 +529,7 @@ export const AdminView: React.FC = () => {
 
   const pendingPosts = allPostsList.filter((p) => p.status === 'pending');
   const pendingCreations = allCreationsList.filter((c) => c.status === 'pending');
+  const pendingReviews = allReviewsList.filter((r) => r.status === 'pending');
   const pendingReports = reportsList.filter((r) => r.status === 'pending');
 
   const handleToggleGameTrack = async (id: string, currentVal: number) => {
@@ -1344,7 +1351,7 @@ export const AdminView: React.FC = () => {
           { id: 'gametracks', label: lang === 'ru' ? 'Аудио игр' : 'Game Audio', icon: Volume2, count: gameTracksList.length, adminOnly: true },
           { id: 'quiz', label: lang === 'ru' ? 'Викторина' : 'Quiz', icon: Sparkles, count: quizPoolMeta?.total_pool_count ?? quizQuestionsList.length, adminOnly: true },
           { id: 'leaderboard', label: lang === 'ru' ? 'Лидеры' : 'Leaderboards', icon: Trophy, count: adminLeaderboardSummary?.total_ranked ?? adminLeaderboard.length, adminOnly: true },
-          { id: 'moderation', label: lang === 'ru' ? 'Модерация' : 'Moderation', icon: ShieldAlert, count: pendingPosts.length + pendingCreations.length + pendingReports.length, adminOnly: false },
+          { id: 'moderation', label: lang === 'ru' ? 'Модерация' : 'Moderation', icon: ShieldAlert, count: pendingPosts.length + pendingCreations.length + pendingReviews.length + pendingReports.length, adminOnly: false },
           { id: 'users', label: lang === 'ru' ? 'Пользователи' : 'Users', icon: Users, count: usersSummary?.total_users ?? usersList.length, adminOnly: true },
           { id: 'user_reset', label: lang === 'ru' ? 'Сброс пользователей' : 'User Reset', icon: RotateCcw, adminOnly: true },
           { id: 'news', label: lang === 'ru' ? 'Новости сайта' : 'Site News', icon: Megaphone, adminOnly: true },
@@ -3227,6 +3234,21 @@ export const AdminView: React.FC = () => {
               </button>
 
               <button
+                onClick={() => setModerationSection('reviews')}
+                className={`flex items-center gap-2 px-4 py-2 rounded-lg transition-all cursor-pointer uppercase shrink-0 ${
+                  moderationSection === 'reviews'
+                    ? 'bg-[#6b1826]/35 text-white border border-[#a82b3e]/60'
+                    : 'text-ash hover:text-white'
+                }`}
+              >
+                <Star className="w-3.5 h-3.5 text-[#e8909c]" />
+                <span>{lang === 'ru' ? 'Рецензии' : 'Reviews'}</span>
+                <span className={`text-[10px] px-1.5 py-0.2 rounded-full ${pendingReviews.length > 0 ? 'bg-[#821c2c]/70 text-white' : 'bg-white/[0.08]'}`}>
+                  {moderationStatusFilter === 'pending' ? pendingReviews.length : allReviewsList.length}
+                </span>
+              </button>
+
+              <button
                 onClick={() => setModerationSection('comments')}
                 className={`flex items-center gap-2 px-4 py-2 rounded-lg transition-all cursor-pointer uppercase shrink-0 ${
                   moderationSection === 'comments'
@@ -3253,7 +3275,7 @@ export const AdminView: React.FC = () => {
               </button>
             </div>
 
-            {(moderationSection === 'posts' || moderationSection === 'creations') && (
+            {(moderationSection === 'posts' || moderationSection === 'creations' || moderationSection === 'reviews') && (
               <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
@@ -3264,7 +3286,13 @@ export const AdminView: React.FC = () => {
                       : 'text-ash hover:text-white border border-white/10'
                   }`}
                 >
-                  На проверке ({moderationSection === 'posts' ? pendingPosts.length : pendingCreations.length})
+                  На проверке (
+                  {moderationSection === 'posts'
+                    ? pendingPosts.length
+                    : moderationSection === 'creations'
+                      ? pendingCreations.length
+                      : pendingReviews.length}
+                  )
                 </button>
                 <button
                   type="button"
@@ -3275,7 +3303,13 @@ export const AdminView: React.FC = () => {
                       : 'text-ash hover:text-white border border-white/10'
                   }`}
                 >
-                  Все ({moderationSection === 'posts' ? allPostsList.length : allCreationsList.length})
+                  Все (
+                  {moderationSection === 'posts'
+                    ? allPostsList.length
+                    : moderationSection === 'creations'
+                      ? allCreationsList.length
+                      : allReviewsList.length}
+                  )
                 </button>
               </div>
             )}
@@ -3579,6 +3613,18 @@ export const AdminView: React.FC = () => {
                 ))
               )}
             </div>
+          )}
+
+          {/* Reviews Moderation Subtab */}
+          {moderationSection === 'reviews' && (
+            <AdminReviewsModerationTab
+              reviews={allReviewsList}
+              statusFilter={moderationStatusFilter}
+              lang={lang}
+              onRefresh={fetchAdminData}
+              onSuccess={(msg) => setStatusMessage(msg)}
+              onError={(msg) => setErrorMessage(msg)}
+            />
           )}
 
           {/* Comments Moderation Subtab */}

@@ -69,6 +69,11 @@ import {
   buildCustomShieldValue,
   parseCustomShieldValue,
   sanitizeCssColor,
+  REACTION_EMOJIS,
+  REACTION_EMOJI_SET,
+  REACTION_TARGET_TYPE_SET,
+  calculateReviewScore,
+  validateReviewText,
 } from './src/utils/logic.js';
 import {
   DAILY_SNIPPET_DURATION_SECONDS,
@@ -1561,8 +1566,16 @@ function normalizeMultilineText(raw: unknown, maxLength: number): string {
 function createNotificationRecord(params: {
   recipientUserId: string;
   actor: { id: string; nickname: string; display_name?: string };
-  type: 'reply' | 'new_post' | 'new_creation' | 'new_comment' | 'news' | 'achievement';
-  targetType: 'post' | 'creation' | 'album' | 'single' | 'news' | 'achievement';
+  type:
+    | 'reply'
+    | 'new_post'
+    | 'new_creation'
+    | 'new_comment'
+    | 'news'
+    | 'achievement'
+    | 'review_approved'
+    | 'review_rejected';
+  targetType: 'post' | 'creation' | 'album' | 'single' | 'news' | 'achievement' | 'review';
   targetId: string;
   targetTitle: string;
   targetLink: string;
@@ -2028,6 +2041,8 @@ app.get('/api/archive/albums', (_req: Request, res: Response) => {
     SELECT * FROM tracks WHERE album_id = ? ORDER BY track_number ASC
   `);
 
+  const summaries = buildReviewRatingSummaries();
+
   const full = albums.map((alb) => {
     let streaming_links = {};
     try {
@@ -2038,12 +2053,29 @@ app.get('/api/archive/albums', (_req: Request, res: Response) => {
     const tracks = rawTracks.map((trk) => ({
       ...trk,
       has_local_audio: localAudioExists(trk.audio_url),
+      rating_summary: summaries.track.get(trk.id) || {
+        avg_score: null,
+        ratings_count: 0,
+        text_reviews_count: 0,
+      },
     }));
+
+    const albumRating = summaries.album.get(alb.id) || {
+      avg_score: null,
+      ratings_count: 0,
+      text_reviews_count: 0,
+    };
+    const tracksAgg = summaries.albumTracks.get(alb.id);
 
     return {
       ...alb,
       streaming_links,
       tracks,
+      rating_summary: {
+        ...albumRating,
+        tracks_avg_score: tracksAgg ? tracksAgg.avg_score : null,
+        tracks_ratings_count: tracksAgg ? tracksAgg.ratings_count : 0,
+      },
     };
   });
 
@@ -2055,6 +2087,8 @@ app.get('/api/archive/singles', (_req: Request, res: Response) => {
     SELECT * FROM singles ORDER BY sort_order ASC, created_at DESC
   `).all() as any[];
 
+  const summaries = buildReviewRatingSummaries();
+
   const full = singles.map((sng) => {
     let streaming_links = {};
     try {
@@ -2064,6 +2098,11 @@ app.get('/api/archive/singles', (_req: Request, res: Response) => {
       ...sng,
       streaming_links,
       has_local_audio: localAudioExists(sng.audio_url),
+      rating_summary: summaries.single.get(sng.id) || {
+        avg_score: null,
+        ratings_count: 0,
+        text_reviews_count: 0,
+      },
     };
   });
 
@@ -2081,13 +2120,37 @@ app.get('/api/archive/albums/:id', (req: Request, res: Response) => {
     if (album.streaming_links_json) streaming_links = JSON.parse(album.streaming_links_json);
   } catch {}
 
+  const summaries = buildReviewRatingSummaries();
   const rawTracks = db.prepare('SELECT * FROM tracks WHERE album_id = ? ORDER BY track_number ASC').all(album.id) as any[];
   const tracks = rawTracks.map((trk) => ({
     ...trk,
     has_local_audio: localAudioExists(trk.audio_url),
+    rating_summary: summaries.track.get(trk.id) || {
+      avg_score: null,
+      ratings_count: 0,
+      text_reviews_count: 0,
+    },
   }));
 
-  res.json({ album: { ...album, streaming_links, tracks } });
+  const albumRating = summaries.album.get(album.id) || {
+    avg_score: null,
+    ratings_count: 0,
+    text_reviews_count: 0,
+  };
+  const tracksAgg = summaries.albumTracks.get(album.id);
+
+  res.json({
+    album: {
+      ...album,
+      streaming_links,
+      tracks,
+      rating_summary: {
+        ...albumRating,
+        tracks_avg_score: tracksAgg ? tracksAgg.avg_score : null,
+        tracks_ratings_count: tracksAgg ? tracksAgg.ratings_count : 0,
+      },
+    },
+  });
 });
 
 // Single details route
@@ -2101,11 +2164,17 @@ app.get('/api/archive/singles/:id', (req: Request, res: Response) => {
   try {
     if (single.streaming_links_json) streaming_links = JSON.parse(single.streaming_links_json);
   } catch {}
+  const summaries = buildReviewRatingSummaries();
   res.json({
     single: {
       ...single,
       streaming_links,
       has_local_audio: localAudioExists(single.audio_url),
+      rating_summary: summaries.single.get(single.id) || {
+        avg_score: null,
+        ratings_count: 0,
+        text_reviews_count: 0,
+      },
     },
   });
 });
@@ -9759,6 +9828,1167 @@ app.get('/api/health', (_req: Request, res: Response) => {
 });
 
 // ----------------------------------------------------------------------------
+// SEO: DYNAMIC ROBOTS.TXT & SITEMAP.XML
+// ----------------------------------------------------------------------------
+
+const SITE_CANONICAL_ORIGIN = 'https://apostlesofdeathmarried.ru';
+
+// ============================================================================
+// STAGE 3: 90-POINT REVIEWS, REVIEW MODERATION & UNIFIED 6-EMOJI REACTIONS
+// ============================================================================
+
+interface AggregatedRatingBucket {
+  avg_score: number | null;
+  ratings_count: number;
+  text_reviews_count: number;
+}
+
+function buildReviewRatingSummaries(): {
+  album: Map<string, AggregatedRatingBucket>;
+  single: Map<string, AggregatedRatingBucket>;
+  track: Map<string, AggregatedRatingBucket>;
+  albumTracks: Map<string, { avg_score: number | null; ratings_count: number }>;
+} {
+  const album = new Map<string, AggregatedRatingBucket>();
+  const single = new Map<string, AggregatedRatingBucket>();
+  const track = new Map<string, AggregatedRatingBucket>();
+  const albumTracks = new Map<string, { avg_score: number | null; ratings_count: number }>();
+
+  try {
+    // Only approved reviews count toward public ratings & text counts
+    const rows = db.prepare(`
+      SELECT
+        target_type,
+        target_id,
+        ROUND(AVG(total_score), 1) as avg_score,
+        COUNT(*) as ratings_count,
+        SUM(CASE WHEN has_text = 1 AND status = 'approved' THEN 1 ELSE 0 END) as text_reviews_count
+      FROM reviews
+      WHERE status = 'approved'
+      GROUP BY target_type, target_id
+    `).all() as Array<{
+      target_type: string;
+      target_id: string;
+      avg_score: number;
+      ratings_count: number;
+      text_reviews_count: number;
+    }>;
+
+    for (const row of rows) {
+      const bucket: AggregatedRatingBucket = {
+        avg_score: typeof row.avg_score === 'number' ? Math.round(row.avg_score) : null,
+        ratings_count: Number(row.ratings_count || 0),
+        text_reviews_count: Number(row.text_reviews_count || 0),
+      };
+      if (row.target_type === 'album') album.set(row.target_id, bucket);
+      else if (row.target_type === 'single') single.set(row.target_id, bucket);
+      else if (row.target_type === 'track') track.set(row.target_id, bucket);
+    }
+
+    // Aggregate individual track scores per album
+    const albumTrackRows = db.prepare(`
+      SELECT
+        t.album_id as album_id,
+        ROUND(AVG(r.total_score), 1) as avg_score,
+        COUNT(*) as ratings_count
+      FROM reviews r
+      JOIN tracks t ON t.id = r.target_id
+      WHERE r.target_type = 'track'
+        AND r.status = 'approved'
+        AND t.album_id IS NOT NULL
+      GROUP BY t.album_id
+    `).all() as Array<{ album_id: string; avg_score: number; ratings_count: number }>;
+
+    for (const row of albumTrackRows) {
+      if (!row.album_id) continue;
+      albumTracks.set(row.album_id, {
+        avg_score: typeof row.avg_score === 'number' ? Math.round(row.avg_score) : null,
+        ratings_count: Number(row.ratings_count || 0),
+      });
+    }
+  } catch (err) {
+    console.warn('[Reviews] Failed to aggregate rating summaries:', err);
+  }
+
+  return { album, single, track, albumTracks };
+}
+
+function getReactionsBatchMap(
+  items: Array<{ target_type: string; target_id: string }>,
+  viewerUserId?: string | null
+): Record<string, { counts: Record<string, number>; user_reactions: string[]; total: number }> {
+  const result: Record<string, { counts: Record<string, number>; user_reactions: string[]; total: number }> = {};
+  if (!items.length) return result;
+
+  // Group target IDs by target_type for fast parameterized queries
+  const byType = new Map<string, Set<string>>();
+  for (const item of items) {
+    if (!REACTION_TARGET_TYPE_SET.has(item.target_type) || !item.target_id) continue;
+    const key = `${item.target_type}:${item.target_id}`;
+    if (!result[key]) {
+      result[key] = { counts: {}, user_reactions: [], total: 0 };
+    }
+    if (!byType.has(item.target_type)) byType.set(item.target_type, new Set());
+    byType.get(item.target_type)!.add(item.target_id);
+  }
+
+  for (const [targetType, idSet] of byType.entries()) {
+    const ids = Array.from(idSet).slice(0, 200);
+    if (ids.length === 0) continue;
+    const placeholders = ids.map(() => '?').join(', ');
+
+    const countRows = db.prepare(`
+      SELECT target_id, emoji, COUNT(*) as cnt
+      FROM reactions
+      WHERE target_type = ? AND target_id IN (${placeholders})
+      GROUP BY target_id, emoji
+    `).all(targetType, ...ids) as Array<{ target_id: string; emoji: string; cnt: number }>;
+
+    for (const row of countRows) {
+      if (!REACTION_EMOJI_SET.has(row.emoji)) continue;
+      const key = `${targetType}:${row.target_id}`;
+      if (!result[key]) result[key] = { counts: {}, user_reactions: [], total: 0 };
+      const cnt = Number(row.cnt || 0);
+      result[key].counts[row.emoji] = cnt;
+      result[key].total += cnt;
+    }
+
+    if (viewerUserId) {
+      const userRows = db.prepare(`
+        SELECT target_id, emoji
+        FROM reactions
+        WHERE user_id = ? AND target_type = ? AND target_id IN (${placeholders})
+      `).all(viewerUserId, targetType, ...ids) as Array<{ target_id: string; emoji: string }>;
+
+      for (const row of userRows) {
+        if (!REACTION_EMOJI_SET.has(row.emoji)) continue;
+        const key = `${targetType}:${row.target_id}`;
+        if (!result[key]) result[key] = { counts: {}, user_reactions: [], total: 0 };
+        if (!result[key].user_reactions.includes(row.emoji)) {
+          result[key].user_reactions.push(row.emoji);
+        }
+      }
+    }
+  }
+
+  return result;
+}
+
+function getReviewTargetMetadataMap(): {
+  album: Map<string, any>;
+  single: Map<string, any>;
+  track: Map<string, any>;
+} {
+  const albumMap = new Map<string, any>();
+  const singleMap = new Map<string, any>();
+  const trackMap = new Map<string, any>();
+
+  const albums = db.prepare('SELECT id, title, format_type, release_year, cover_url, duration_seconds FROM albums').all() as any[];
+  for (const alb of albums) {
+    albumMap.set(alb.id, alb);
+  }
+
+  const singles = db.prepare('SELECT id, title, release_year, cover_url, audio_url, duration_seconds FROM singles').all() as any[];
+  for (const sng of singles) {
+    singleMap.set(sng.id, sng);
+  }
+
+  const tracks = db.prepare(`
+    SELECT t.id, t.album_id, t.title, t.track_number, t.duration_seconds, t.audio_url,
+           a.title as album_title, a.cover_url as album_cover_url, a.release_year as album_release_year
+    FROM tracks t
+    LEFT JOIN albums a ON a.id = t.album_id
+    WHERE t.album_id IS NOT NULL
+  `).all() as any[];
+  for (const trk of tracks) {
+    trackMap.set(trk.id, trk);
+  }
+
+  return { album: albumMap, single: singleMap, track: trackMap };
+}
+
+function resolveReviewTargetMeta(
+  targetType: string,
+  targetId: string,
+  maps: ReturnType<typeof getReviewTargetMetadataMap>
+): {
+  title: string;
+  subtitle: string | null;
+  cover_url: string | null;
+  album_id: string | null;
+  audio_url: string | null;
+  has_local_audio: boolean;
+  duration_seconds: number;
+  release_year: number | null;
+} | null {
+  if (targetType === 'album') {
+    const alb = maps.album.get(targetId);
+    if (!alb) return null;
+    return {
+      title: alb.title,
+      subtitle: alb.format_type === 'ep' ? 'EP' : 'Альбом',
+      cover_url: alb.cover_url || null,
+      album_id: alb.id,
+      audio_url: null,
+      has_local_audio: false,
+      duration_seconds: Number(alb.duration_seconds || 0),
+      release_year: alb.release_year ?? null,
+    };
+  }
+  if (targetType === 'single') {
+    const sng = maps.single.get(targetId);
+    if (!sng) return null;
+    return {
+      title: sng.title,
+      subtitle: 'Сингл',
+      cover_url: sng.cover_url || null,
+      album_id: null,
+      audio_url: sng.audio_url || null,
+      has_local_audio: localAudioExists(sng.audio_url),
+      duration_seconds: Number(sng.duration_seconds || 0),
+      release_year: sng.release_year ?? null,
+    };
+  }
+  if (targetType === 'track') {
+    const trk = maps.track.get(targetId);
+    if (!trk) return null;
+    return {
+      title: trk.title,
+      subtitle: trk.album_title ? `Трек · ${trk.album_title}` : 'Трек',
+      cover_url: trk.album_cover_url || null,
+      album_id: trk.album_id || null,
+      audio_url: trk.audio_url || null,
+      has_local_audio: localAudioExists(trk.audio_url),
+      duration_seconds: Number(trk.duration_seconds || 0),
+      release_year: trk.album_release_year ?? null,
+    };
+  }
+  return null;
+}
+
+// Public read-only site news endpoint (with unified reactions)
+app.get('/api/news', (req: Request, res: Response) => {
+  setNoStoreHeaders(res);
+  const viewer = getSessionUser(req);
+  const limit = Math.min(30, Math.max(1, Number(req.query.limit) || 10));
+  const rows = db.prepare(`
+    SELECT sn.id, sn.title, sn.message, sn.link, sn.created_at,
+           COALESCE(u.nickname, sn.author_nickname, 'admin') as author_nickname
+    FROM site_news sn
+    LEFT JOIN users u ON u.id = COALESCE(sn.created_by, sn.author_id)
+    ORDER BY datetime(sn.created_at) DESC
+    LIMIT ?
+  `).all(limit) as any[];
+
+  const rxMap = getReactionsBatchMap(
+    rows.map((n) => ({ target_type: 'news', target_id: n.id })),
+    viewer?.id
+  );
+
+  res.json({
+    news: rows.map((n) => ({
+      ...n,
+      reactions: rxMap[`news:${n.id}`] || { counts: {}, user_reactions: [], total: 0 },
+    })),
+  });
+});
+
+// Unified Reactions Batch GET (strictly read-only, never triggers CloudSync)
+app.get('/api/reactions', (req: Request, res: Response) => {
+  setNoStoreHeaders(res);
+  const viewer = getSessionUser(req);
+  const items: Array<{ target_type: string; target_id: string }> = [];
+
+  const targetTypeParam = String(req.query.target_type || '').trim();
+  const targetIdsParam = String(req.query.target_ids || '').trim();
+  const itemsParam = String(req.query.items || '').trim();
+
+  if (targetTypeParam && targetIdsParam && REACTION_TARGET_TYPE_SET.has(targetTypeParam)) {
+    const ids = targetIdsParam
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 150);
+    for (const id of ids) {
+      items.push({ target_type: targetTypeParam, target_id: id });
+    }
+  } else if (itemsParam) {
+    const pairs = itemsParam
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 150);
+    for (const pair of pairs) {
+      const idx = pair.indexOf(':');
+      if (idx <= 0) continue;
+      const tType = pair.slice(0, idx).trim();
+      const tId = pair.slice(idx + 1).trim();
+      if (REACTION_TARGET_TYPE_SET.has(tType) && tId) {
+        items.push({ target_type: tType, target_id: tId });
+      }
+    }
+  }
+
+  const reactions = getReactionsBatchMap(items, viewer?.id);
+  res.json({ emojis: REACTION_EMOJIS, reactions });
+});
+
+// Unified Reactions Toggle POST (1-click toggle, anti-abuse review support XP)
+app.post('/api/reactions/toggle', requireAuth, async (req: AuthRequest, res: Response) => {
+  const targetType = String(req.body?.target_type || '').trim();
+  const targetId = String(req.body?.target_id || '').trim();
+  const emoji = String(req.body?.emoji || '').trim();
+
+  if (!REACTION_TARGET_TYPE_SET.has(targetType)) {
+    res.status(400).json({ error: 'Неподдерживаемый тип объекта реакции.' });
+    return;
+  }
+  if (!targetId || targetId.length > 120) {
+    res.status(400).json({ error: 'Некорректный идентификатор объекта.' });
+    return;
+  }
+  if (!REACTION_EMOJI_SET.has(emoji)) {
+    res.status(400).json({ error: 'Неподдерживаемая реакция.' });
+    return;
+  }
+
+  // Verify target exists
+  let reviewRow: { id: string; user_id: string; status: string } | undefined;
+  let creationRow: { id: string; user_id: string; status: string } | undefined;
+
+  if (targetType === 'review') {
+    reviewRow = db.prepare('SELECT id, user_id, status FROM reviews WHERE id = ?').get(targetId) as any;
+    if (!reviewRow) {
+      res.status(404).json({ error: 'Рецензия не найдена.' });
+      return;
+    }
+  } else if (targetType === 'post') {
+    const exists = db.prepare('SELECT id FROM posts WHERE id = ?').get(targetId);
+    if (!exists) {
+      res.status(404).json({ error: 'Тема не найдена.' });
+      return;
+    }
+  } else if (targetType === 'comment' || targetType === 'release_comment') {
+    const exists = db.prepare('SELECT id FROM comments WHERE id = ?').get(targetId);
+    if (!exists) {
+      res.status(404).json({ error: 'Комментарий не найден.' });
+      return;
+    }
+  } else if (targetType === 'creation') {
+    creationRow = db.prepare('SELECT id, user_id, status FROM creations WHERE id = ?').get(targetId) as any;
+    if (!creationRow) {
+      res.status(404).json({ error: 'Работа не найдена.' });
+      return;
+    }
+  } else if (targetType === 'news') {
+    const exists = db.prepare('SELECT id FROM site_news WHERE id = ?').get(targetId);
+    if (!exists) {
+      res.status(404).json({ error: 'Новость не найдена.' });
+      return;
+    }
+  }
+
+  const userId = req.user!.id;
+  const legacyType = emoji === '💀' ? 'skull' : 'rose';
+  let active = false;
+  let supportXpGranted = 0;
+
+  db.transaction(() => {
+    const existing = db.prepare(`
+      SELECT id FROM reactions
+      WHERE user_id = ? AND target_type = ? AND target_id = ? AND emoji = ?
+    `).get(userId, targetType, targetId, emoji) as { id: string } | undefined;
+
+    if (existing) {
+      db.prepare('DELETE FROM reactions WHERE id = ?').run(existing.id);
+      active = false;
+    } else {
+      db.prepare(`
+        INSERT INTO reactions (id, user_id, target_type, target_id, emoji, reaction_type)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run('rx_' + crypto.randomUUID().slice(0, 10), userId, targetType, targetId, emoji, legacyType);
+      active = true;
+    }
+
+    const total = Number(
+      (db.prepare('SELECT COUNT(*) as c FROM reactions WHERE target_type = ? AND target_id = ?').get(targetType, targetId) as any)?.c || 0
+    );
+
+    if (targetType === 'post') {
+      db.prepare('UPDATE posts SET reactions_count = ? WHERE id = ?').run(total, targetId);
+    } else if (targetType === 'creation') {
+      db.prepare('UPDATE creations SET likes_count = ? WHERE id = ?').run(total, targetId);
+    } else if (targetType === 'review') {
+      db.prepare('UPDATE reviews SET likes_count = ? WHERE id = ?').run(total, targetId);
+
+      // Review author support XP: +2 XP per unique supporter (non-self, approved review, max +20 XP per review)
+      if (active && reviewRow && reviewRow.user_id !== userId && reviewRow.status === 'approved') {
+        const claimsCountRow = db
+          .prepare('SELECT COUNT(*) as c FROM review_support_xp_claims WHERE review_id = ?')
+          .get(reviewRow.id) as { c?: number } | undefined;
+        if (Number(claimsCountRow?.c || 0) < 10) {
+          const claimIns = db.prepare(`
+            INSERT OR IGNORE INTO review_support_xp_claims (review_id, supporter_user_id, xp_awarded)
+            VALUES (?, ?, 2)
+          `).run(reviewRow.id, userId);
+          if (claimIns.changes === 1) {
+            const grant = awardXpWithRef({
+              userId: reviewRow.user_id,
+              amount: 2,
+              source: 'review_support',
+              details: 'Поддержка рецензии сообществом',
+              referenceKey: `review:support:${reviewRow.id}:${userId}`,
+            });
+            if (grant.awarded) {
+              supportXpGranted = grant.amount;
+            }
+          }
+        }
+      }
+    }
+  })();
+
+  if (active && creationRow && creationRow.user_id !== userId && creationRow.status === 'approved') {
+    evaluateUserAchievements(creationRow.user_id);
+  }
+
+  const batch = getReactionsBatchMap([{ target_type: targetType, target_id: targetId }], userId);
+  const summary = batch[`${targetType}:${targetId}`] || { counts: {}, user_reactions: [], total: 0 };
+
+  await flushCloudBackupAndRespond(res, {
+    ok: true,
+    active,
+    emoji,
+    summary,
+    support_xp_granted: supportXpGranted,
+  });
+});
+
+// Reviews Rateable Catalog (Albums/EP, Singles, Album Tracks) + Viewer's Existing Reviews
+app.get('/api/reviews/catalog', (req: Request, res: Response) => {
+  setNoStoreHeaders(res);
+  const viewer = getSessionUser(req);
+  const summaries = buildReviewRatingSummaries();
+
+  const albums = db.prepare(`
+    SELECT id, title, format_type, release_year, cover_url, duration_seconds, sort_order
+    FROM albums
+    ORDER BY sort_order ASC, release_year DESC, created_at DESC
+  `).all() as any[];
+
+  const singles = db.prepare(`
+    SELECT id, title, release_year, cover_url, audio_url, duration_seconds, sort_order
+    FROM singles
+    ORDER BY sort_order ASC, release_year DESC, created_at DESC
+  `).all() as any[];
+
+  const tracks = db.prepare(`
+    SELECT t.id, t.album_id, t.title, t.track_number, t.duration_seconds, t.audio_url,
+           a.title as album_title, a.cover_url as album_cover_url, a.release_year as album_release_year, a.sort_order as album_sort
+    FROM tracks t
+    JOIN albums a ON a.id = t.album_id
+    ORDER BY a.sort_order ASC, t.track_number ASC
+  `).all() as any[];
+
+  const albumItems = albums.map((alb) => {
+    const s = summaries.album.get(alb.id);
+    const tAgg = summaries.albumTracks.get(alb.id);
+    return {
+      target_type: 'album' as const,
+      target_id: alb.id,
+      title: alb.title,
+      subtitle: alb.format_type === 'ep' ? 'EP' : 'Альбом',
+      album_id: alb.id,
+      album_title: alb.title,
+      format_type: alb.format_type === 'ep' ? 'ep' : 'album',
+      release_year: alb.release_year ?? null,
+      cover_url: alb.cover_url || '',
+      duration_seconds: Number(alb.duration_seconds || 0),
+      avg_score: s ? s.avg_score : null,
+      ratings_count: s ? s.ratings_count : 0,
+      text_reviews_count: s ? s.text_reviews_count : 0,
+      tracks_avg_score: tAgg ? tAgg.avg_score : null,
+      tracks_ratings_count: tAgg ? tAgg.ratings_count : 0,
+    };
+  });
+
+  const singleItems = singles.map((sng) => {
+    const s = summaries.single.get(sng.id);
+    return {
+      target_type: 'single' as const,
+      target_id: sng.id,
+      title: sng.title,
+      subtitle: 'Сингл',
+      album_id: null,
+      album_title: null,
+      format_type: 'single' as const,
+      release_year: sng.release_year ?? null,
+      cover_url: sng.cover_url || '',
+      audio_url: sng.audio_url || '',
+      has_local_audio: localAudioExists(sng.audio_url),
+      duration_seconds: Number(sng.duration_seconds || 0),
+      avg_score: s ? s.avg_score : null,
+      ratings_count: s ? s.ratings_count : 0,
+      text_reviews_count: s ? s.text_reviews_count : 0,
+    };
+  });
+
+  const trackItems = tracks.map((trk) => {
+    const s = summaries.track.get(trk.id);
+    return {
+      target_type: 'track' as const,
+      target_id: trk.id,
+      title: trk.title,
+      subtitle: trk.album_title ? `${trk.album_title} · #${trk.track_number}` : `Трек #${trk.track_number}`,
+      album_id: trk.album_id,
+      album_title: trk.album_title || null,
+      format_type: 'track' as const,
+      release_year: trk.album_release_year ?? null,
+      cover_url: trk.album_cover_url || '',
+      audio_url: trk.audio_url || '',
+      has_local_audio: localAudioExists(trk.audio_url),
+      duration_seconds: Number(trk.duration_seconds || 0),
+      avg_score: s ? s.avg_score : null,
+      ratings_count: s ? s.ratings_count : 0,
+      text_reviews_count: s ? s.text_reviews_count : 0,
+    };
+  });
+
+  const myReviewsMap: Record<string, any> = {};
+  if (viewer) {
+    const mine = db.prepare(`
+      SELECT id, target_type, target_id, c_lyrics, c_structure, c_sound, c_charisma, c_vibe,
+             total_score, review_text, has_text, status, rejection_reason, updated_at
+      FROM reviews
+      WHERE user_id = ?
+    `).all(viewer.id) as any[];
+    for (const r of mine) {
+      myReviewsMap[`${r.target_type}:${r.target_id}`] = {
+        ...r,
+        has_text: Boolean(r.has_text),
+      };
+    }
+  }
+
+  res.json({
+    albums: albumItems,
+    singles: singleItems,
+    tracks: trackItems,
+    my_reviews: myReviewsMap,
+  });
+});
+
+// Community Ratings Leaderboard by Category (album | single | track)
+app.get('/api/reviews/leaderboard', (req: Request, res: Response) => {
+  setNoStoreHeaders(res);
+  const rawType = String(req.query.type || 'album').trim();
+  const targetType = rawType === 'single' || rawType === 'track' ? rawType : 'album';
+  const summaries = buildReviewRatingSummaries();
+  const metaMaps = getReviewTargetMetadataMap();
+
+  const bucketMap =
+    targetType === 'album' ? summaries.album : targetType === 'single' ? summaries.single : summaries.track;
+
+  const entries: any[] = [];
+  for (const [targetId, bucket] of bucketMap.entries()) {
+    if (bucket.ratings_count <= 0 || bucket.avg_score === null) continue;
+    const meta = resolveReviewTargetMeta(targetType, targetId, metaMaps);
+    if (!meta) continue;
+    const tracksAgg = targetType === 'album' ? summaries.albumTracks.get(targetId) : undefined;
+    entries.push({
+      target_type: targetType,
+      target_id: targetId,
+      title: meta.title,
+      subtitle: meta.subtitle,
+      cover_url: meta.cover_url || '',
+      album_id: meta.album_id,
+      audio_url: meta.audio_url || '',
+      has_local_audio: meta.has_local_audio,
+      duration_seconds: meta.duration_seconds,
+      release_year: meta.release_year,
+      avg_score: bucket.avg_score,
+      ratings_count: bucket.ratings_count,
+      text_reviews_count: bucket.text_reviews_count,
+      tracks_avg_score: tracksAgg ? tracksAgg.avg_score : null,
+      tracks_ratings_count: tracksAgg ? tracksAgg.ratings_count : 0,
+    });
+  }
+
+  entries.sort((a, b) => {
+    if ((b.avg_score || 0) !== (a.avg_score || 0)) return (b.avg_score || 0) - (a.avg_score || 0);
+    if (b.ratings_count !== a.ratings_count) return b.ratings_count - a.ratings_count;
+    return a.title.localeCompare(b.title);
+  });
+
+  res.json({ type: targetType, items: entries.slice(0, 30) });
+});
+
+// Reviews & Ratings Feed
+app.get('/api/reviews', (req: Request, res: Response) => {
+  setNoStoreHeaders(res);
+  const viewer = getSessionUser(req);
+  const targetType = String(req.query.target_type || '').trim();
+  const targetId = String(req.query.target_id || '').trim();
+  const userIdParam = String(req.query.user_id || '').trim();
+  const nicknameParam = String(req.query.nickname || '').trim();
+  const onlyText = req.query.only_text === '1' || req.query.only_text === 'true';
+  const sort = String(req.query.sort || 'popular').trim();
+  const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 40));
+  const offset = Math.max(0, Number(req.query.offset) || 0);
+
+  let resolvedUserId = userIdParam;
+  if (!resolvedUserId && nicknameParam) {
+    const u = db.prepare('SELECT id FROM users WHERE nickname = ? COLLATE NOCASE').get(nicknameParam) as { id: string } | undefined;
+    if (!u) {
+      res.json({ reviews: [], stats: { total_count: 0, avg_score: null, text_count: 0 } });
+      return;
+    }
+    resolvedUserId = u.id;
+  }
+
+  const isViewingOwnReviews = Boolean(viewer && resolvedUserId && viewer.id === resolvedUserId);
+  const isStaff = Boolean(viewer && (viewer.role_id === 'admin' || viewer.role_id === 'moderator'));
+
+  const whereClauses: string[] = [];
+  const params: any[] = [];
+
+  if (targetType === 'album' || targetType === 'single' || targetType === 'track') {
+    whereClauses.push('r.target_type = ?');
+    params.push(targetType);
+  }
+  if (targetId) {
+    whereClauses.push('r.target_id = ?');
+    params.push(targetId);
+  }
+  if (resolvedUserId) {
+    whereClauses.push('r.user_id = ?');
+    params.push(resolvedUserId);
+  }
+  if (onlyText) {
+    whereClauses.push('r.has_text = 1');
+  }
+
+  // Strictly protect unapproved / rejected text reviews from public view
+  if (!isViewingOwnReviews && !isStaff) {
+    whereClauses.push("r.status = 'approved'");
+  } else if (!resolvedUserId) {
+    // On the main public feed, even admins/mods see approved items so feed stays clean (moderation happens in AdminView)
+    whereClauses.push("r.status = 'approved'");
+  }
+
+  const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+  const orderSql =
+    sort === 'newest'
+      ? 'ORDER BY datetime(r.updated_at) DESC, datetime(r.created_at) DESC'
+      : sort === 'top'
+        ? 'ORDER BY r.total_score DESC, r.likes_count DESC, datetime(r.created_at) DESC'
+        : 'ORDER BY r.likes_count DESC, r.has_text DESC, datetime(r.created_at) DESC';
+
+  const rows = db.prepare(`
+    SELECT
+      r.*,
+      u.nickname as author_nickname,
+      p.display_name as author_name,
+      p.avatar_url as author_avatar,
+      p.level as author_level,
+      p.equipped_frame as author_frame,
+      p.equipped_name_style as author_name_style,
+      p.equipped_badge as author_badge,
+      p.equipped_title as author_title
+    FROM reviews r
+    JOIN users u ON u.id = r.user_id
+    JOIN profiles p ON p.user_id = u.id
+    ${whereSql}
+    ${orderSql}
+    LIMIT ? OFFSET ?
+  `).all(...params, limit, offset) as any[];
+
+  const metaMaps = getReviewTargetMetadataMap();
+  const rxMap = getReactionsBatchMap(
+    rows.map((r) => ({ target_type: 'review', target_id: r.id })),
+    viewer?.id
+  );
+
+  const formatted = rows
+    .map((r) => {
+      const meta = resolveReviewTargetMeta(r.target_type, r.target_id, metaMaps);
+      if (!meta) return null;
+      const canSeePrivateStatus = Boolean(viewer && (viewer.id === r.user_id || isStaff));
+      const safeText = r.status === 'approved' || canSeePrivateStatus ? String(r.review_text || '') : '';
+      return {
+        id: r.id,
+        user_id: r.user_id,
+        target_type: r.target_type,
+        target_id: r.target_id,
+        c_lyrics: Number(r.c_lyrics),
+        c_structure: Number(r.c_structure),
+        c_sound: Number(r.c_sound),
+        c_charisma: Number(r.c_charisma),
+        c_vibe: Number(r.c_vibe),
+        total_score: Number(r.total_score),
+        review_text: safeText,
+        has_text: Boolean(r.has_text),
+        status: r.status,
+        rejection_reason: canSeePrivateStatus ? r.rejection_reason || null : null,
+        likes_count: Number(r.likes_count || 0),
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+        author_nickname: r.author_nickname,
+        author_name: r.author_name || r.author_nickname,
+        author_avatar: r.author_avatar || '/assets/aistudio/photo_2026-09-21_19-56-44_8c854c0f.jpg',
+        author_level: Number(r.author_level || 1),
+        author_frame: r.author_frame || null,
+        author_name_style: r.author_name_style || null,
+        author_badge: r.author_badge || null,
+        author_title: r.author_title || null,
+        target_title: meta.title,
+        target_subtitle: meta.subtitle,
+        target_cover_url: meta.cover_url,
+        target_album_id: meta.album_id,
+        target_audio_url: meta.audio_url,
+        target_has_local_audio: meta.has_local_audio,
+        target_duration_seconds: meta.duration_seconds,
+        target_release_year: meta.release_year,
+        reactions: rxMap[`review:${r.id}`] || { counts: {}, user_reactions: [], total: 0 },
+      };
+    })
+    .filter(Boolean);
+
+  // User stats if filtering by user_id
+  let stats: { total_count: number; avg_score: number | null; text_count: number } | undefined;
+  if (resolvedUserId) {
+    const statWhere = isViewingOwnReviews || isStaff
+      ? 'WHERE user_id = ?'
+      : "WHERE user_id = ? AND status = 'approved'";
+    const agg = db.prepare(`
+      SELECT COUNT(*) as cnt, ROUND(AVG(total_score), 1) as avg_score,
+             SUM(CASE WHEN has_text = 1 THEN 1 ELSE 0 END) as text_cnt
+      FROM reviews
+      ${statWhere}
+    `).get(resolvedUserId) as any;
+    stats = {
+      total_count: Number(agg?.cnt || 0),
+      avg_score: typeof agg?.avg_score === 'number' ? Math.round(agg.avg_score) : null,
+      text_count: Number(agg?.text_cnt || 0),
+    };
+  }
+
+  res.json({ reviews: formatted, stats });
+});
+
+// Create or Update Review / Quick Rating (No separate admin score; 1 per user+target)
+app.post('/api/reviews', requireAuth, async (req: AuthRequest, res: Response) => {
+  const userId = req.user!.id;
+  const targetType = String(req.body?.target_type || '').trim();
+  const targetId = String(req.body?.target_id || '').trim();
+
+  if (targetType !== 'album' && targetType !== 'single' && targetType !== 'track') {
+    res.status(400).json({ error: 'Выберите корректный тип объекта: альбом, сингл или трек.' });
+    return;
+  }
+  if (!targetId) {
+    res.status(400).json({ error: 'Укажите релиз или трек для оценки.' });
+    return;
+  }
+
+  // Validate target exists in DB
+  let targetTitle = '';
+  if (targetType === 'album') {
+    const row = db.prepare('SELECT id, title FROM albums WHERE id = ?').get(targetId) as { id: string; title: string } | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'Альбом или EP не найден.' });
+      return;
+    }
+    targetTitle = row.title;
+  } else if (targetType === 'single') {
+    const row = db.prepare('SELECT id, title FROM singles WHERE id = ?').get(targetId) as { id: string; title: string } | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'Сингл не найден.' });
+      return;
+    }
+    targetTitle = row.title;
+  } else {
+    const row = db.prepare('SELECT id, title FROM tracks WHERE id = ? AND album_id IS NOT NULL').get(targetId) as { id: string; title: string } | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'Трек не найден.' });
+      return;
+    }
+    targetTitle = row.title;
+  }
+
+  // Validate 5 numeric criteria (1..10)
+  const rawCriteria = {
+    c_lyrics: Number(req.body?.c_lyrics),
+    c_structure: Number(req.body?.c_structure),
+    c_sound: Number(req.body?.c_sound),
+    c_charisma: Number(req.body?.c_charisma),
+    c_vibe: Number(req.body?.c_vibe),
+  };
+  for (const val of Object.values(rawCriteria)) {
+    if (!Number.isFinite(val) || val < 1 || val > 10) {
+      res.status(400).json({ error: 'Все 5 критериев должны быть числами от 1 до 10.' });
+      return;
+    }
+  }
+
+  const calculated = calculateReviewScore(rawCriteria);
+  const textCheck = validateReviewText(req.body?.review_text);
+  if (!textCheck.valid) {
+    res.status(400).json({ error: textCheck.error || 'Некорректный текст рецензии.' });
+    return;
+  }
+
+  const existing = db.prepare(`
+    SELECT * FROM reviews WHERE user_id = ? AND target_type = ? AND target_id = ?
+  `).get(userId, targetType, targetId) as any;
+
+  let nextStatus: 'approved' | 'pending' = textCheck.isTextReview ? 'pending' : 'approved';
+  // If user already had an approved text review and edited ONLY the sliders without changing text, keep it approved
+  if (
+    existing &&
+    textCheck.isTextReview &&
+    existing.status === 'approved' &&
+    Boolean(existing.has_text) &&
+    String(existing.review_text || '').trim() === textCheck.cleanedText
+  ) {
+    nextStatus = 'approved';
+  }
+
+  let reviewId = existing?.id || 'rev_' + crypto.randomUUID().slice(0, 10);
+  let xpAwarded = 0;
+  let dailyLimitReached = false;
+
+  db.transaction(() => {
+    if (existing) {
+      db.prepare(`
+        UPDATE reviews
+        SET c_lyrics = ?, c_structure = ?, c_sound = ?, c_charisma = ?, c_vibe = ?,
+            total_score = ?, review_text = ?, has_text = ?, status = ?,
+            rejection_reason = CASE WHEN ? = 'pending' THEN NULL ELSE rejection_reason END,
+            moderated_by = CASE WHEN ? = 'pending' THEN NULL ELSE moderated_by END,
+            moderated_at = CASE WHEN ? = 'pending' THEN NULL ELSE moderated_at END,
+            updated_at = datetime('now')
+        WHERE id = ?
+      `).run(
+        calculated.c_lyrics,
+        calculated.c_structure,
+        calculated.c_sound,
+        calculated.c_charisma,
+        calculated.c_vibe,
+        calculated.totalScore,
+        textCheck.cleanedText,
+        textCheck.isTextReview ? 1 : 0,
+        nextStatus,
+        nextStatus,
+        nextStatus,
+        nextStatus,
+        existing.id
+      );
+    } else {
+      db.prepare(`
+        INSERT INTO reviews (
+          id, user_id, target_type, target_id,
+          c_lyrics, c_structure, c_sound, c_charisma, c_vibe, total_score,
+          review_text, has_text, status
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        reviewId,
+        userId,
+        targetType,
+        targetId,
+        calculated.c_lyrics,
+        calculated.c_structure,
+        calculated.c_sound,
+        calculated.c_charisma,
+        calculated.c_vibe,
+        calculated.totalScore,
+        textCheck.cleanedText,
+        textCheck.isTextReview ? 1 : 0,
+        nextStatus
+      );
+    }
+
+    // Quick rating XP (+5 XP, once forever per (user, target), max 5 rewarded quick ratings per MSK day)
+    if (!textCheck.isTextReview) {
+      const claim = db.prepare(`
+        SELECT rating_xp_claimed, text_xp_claimed
+        FROM review_xp_claims
+        WHERE user_id = ? AND target_type = ? AND target_id = ?
+      `).get(userId, targetType, targetId) as { rating_xp_claimed: number; text_xp_claimed: number } | undefined;
+
+      const alreadyClaimed = Number(claim?.rating_xp_claimed || 0) > 0 || Number(claim?.text_xp_claimed || 0) > 0;
+      if (!alreadyClaimed) {
+        const dayStartUtc = getMoscowDayStartSqliteUtc();
+        const dailyQuickRow = db.prepare(`
+          SELECT COUNT(*) as cnt FROM xp_transactions
+          WHERE user_id = ? AND source = 'review_rating' AND amount > 0 AND datetime(created_at) >= datetime(?)
+        `).get(userId, dayStartUtc) as { cnt?: number } | undefined;
+
+        if (Number(dailyQuickRow?.cnt || 0) < 5) {
+          const grant = awardXpWithRef({
+            userId,
+            amount: 5,
+            source: 'review_rating',
+            details: `Быстрая оценка: ${targetTitle}`,
+            referenceKey: `review:rating:${userId}:${targetType}:${targetId}`,
+          });
+          if (grant.awarded) {
+            xpAwarded = grant.amount;
+            db.prepare(`
+              INSERT INTO review_xp_claims (user_id, target_type, target_id, rating_xp_claimed, text_xp_claimed)
+              VALUES (?, ?, ?, 5, 0)
+              ON CONFLICT(user_id, target_type, target_id) DO UPDATE SET
+                rating_xp_claimed = MAX(rating_xp_claimed, 5),
+                updated_at = datetime('now')
+            `).run(userId, targetType, targetId);
+          }
+        } else {
+          dailyLimitReached = true;
+        }
+      }
+    }
+  })();
+
+  const saved = db.prepare('SELECT * FROM reviews WHERE id = ?').get(reviewId) as any;
+
+  await flushCloudBackupAndRespond(res, {
+    ok: true,
+    review: {
+      ...saved,
+      has_text: Boolean(saved?.has_text),
+    },
+    is_edit: Boolean(existing),
+    status: nextStatus,
+    xp_awarded: xpAwarded,
+    daily_limit_reached: dailyLimitReached,
+  });
+});
+
+// Delete Review (Owner or Admin/Moderator; NEVER clears review_xp_claims anti-abuse ledger!)
+app.delete('/api/reviews/:id', requireAuth, async (req: AuthRequest, res: Response) => {
+  const review = db.prepare('SELECT id, user_id FROM reviews WHERE id = ?').get(req.params.id) as
+    | { id: string; user_id: string }
+    | undefined;
+  if (!review) {
+    res.status(404).json({ error: 'Рецензия не найдена.' });
+    return;
+  }
+  const isStaff = req.user!.role_id === 'admin' || req.user!.role_id === 'moderator';
+  if (review.user_id !== req.user!.id && !isStaff) {
+    res.status(403).json({ error: 'Недостаточно прав для удаления этой рецензии.' });
+    return;
+  }
+
+  db.transaction(() => {
+    db.prepare("DELETE FROM reactions WHERE target_type = 'review' AND target_id = ?").run(review.id);
+    db.prepare('DELETE FROM reviews WHERE id = ?').run(review.id);
+  })();
+
+  await flushCloudBackupAndRespond(res, { ok: true, id: review.id });
+});
+
+// Admin & Moderator: Text Reviews Moderation Queue
+app.get('/api/admin/moderation/reviews', requireAdminOrMod, (req: AuthRequest, res: Response) => {
+  setNoStoreHeaders(res);
+  const statusFilter = String(req.query.status || 'all').trim();
+  const whereStatus =
+    statusFilter === 'pending' || statusFilter === 'approved' || statusFilter === 'rejected'
+      ? 'AND r.status = ?'
+      : '';
+  const queryParams: any[] = whereStatus ? [statusFilter] : [];
+
+  const rows = db.prepare(`
+    SELECT
+      r.*,
+      u.nickname as author_nickname,
+      p.display_name as author_name,
+      p.avatar_url as author_avatar,
+      p.level as author_level,
+      p.equipped_frame as author_frame,
+      p.equipped_name_style as author_name_style,
+      p.equipped_badge as author_badge,
+      p.equipped_title as author_title
+    FROM reviews r
+    JOIN users u ON u.id = r.user_id
+    JOIN profiles p ON p.user_id = u.id
+    WHERE r.has_text = 1 ${whereStatus}
+    ORDER BY
+      CASE WHEN r.status = 'pending' THEN 0 ELSE 1 END ASC,
+      datetime(r.updated_at) DESC
+    LIMIT 200
+  `).all(...queryParams) as any[];
+
+  const pendingRow = db.prepare(`
+    SELECT COUNT(*) as cnt FROM reviews WHERE has_text = 1 AND status = 'pending'
+  `).get() as { cnt?: number } | undefined;
+
+  const metaMaps = getReviewTargetMetadataMap();
+
+  const reviews = rows.map((r) => {
+    const meta = resolveReviewTargetMeta(r.target_type, r.target_id, metaMaps);
+    return {
+      ...r,
+      has_text: Boolean(r.has_text),
+      target_title: meta?.title || r.target_id,
+      target_subtitle: meta?.subtitle || r.target_type,
+      target_cover_url: meta?.cover_url || null,
+      target_release_year: meta?.release_year || null,
+    };
+  });
+
+  res.json({
+    reviews,
+    pending_count: Number(pendingRow?.cnt || 0),
+  });
+});
+
+// Admin & Moderator: Approve Text Review (+35 XP or +30 XP diff if +5 quick rating was already claimed, max 3/day MSK)
+app.post('/api/admin/moderation/reviews/:id/approve', requireAdminOrMod, async (req: AuthRequest, res: Response) => {
+  const review = db.prepare('SELECT * FROM reviews WHERE id = ?').get(req.params.id) as any;
+  if (!review || !review.has_text) {
+    res.status(404).json({ error: 'Текстовая рецензия не найдена.' });
+    return;
+  }
+
+  const metaMaps = getReviewTargetMetadataMap();
+  const meta = resolveReviewTargetMeta(review.target_type, review.target_id, metaMaps);
+  const targetTitle = meta?.title || review.target_id;
+
+  let xpAwarded = 0;
+
+  db.transaction(() => {
+    db.prepare(`
+      UPDATE reviews
+      SET status = 'approved',
+          rejection_reason = NULL,
+          moderated_by = ?,
+          moderated_at = datetime('now'),
+          updated_at = datetime('now')
+      WHERE id = ?
+    `).run(req.user!.id, review.id);
+
+    const claim = db.prepare(`
+      SELECT rating_xp_claimed, text_xp_claimed
+      FROM review_xp_claims
+      WHERE user_id = ? AND target_type = ? AND target_id = ?
+    `).get(review.user_id, review.target_type, review.target_id) as
+      | { rating_xp_claimed: number; text_xp_claimed: number }
+      | undefined;
+
+    if (!claim || Number(claim.text_xp_claimed || 0) === 0) {
+      const dayStartUtc = getMoscowDayStartSqliteUtc();
+      const dailyTextRow = db.prepare(`
+        SELECT COUNT(*) as cnt FROM xp_transactions
+        WHERE user_id = ? AND source = 'review_text' AND amount > 0 AND datetime(created_at) >= datetime(?)
+      `).get(review.user_id, dayStartUtc) as { cnt?: number } | undefined;
+
+      if (Number(dailyTextRow?.cnt || 0) < 3) {
+        const alreadyPaid = Number(claim?.rating_xp_claimed || 0);
+        const diffAmount = Math.max(0, 35 - alreadyPaid);
+        if (diffAmount > 0) {
+          const grant = awardXpWithRef({
+            userId: review.user_id,
+            amount: diffAmount,
+            source: 'review_text',
+            details: `Рецензия на «${targetTitle}»`,
+            referenceKey: `review:text:${review.user_id}:${review.target_type}:${review.target_id}`,
+          });
+          if (grant.awarded) {
+            xpAwarded = grant.amount;
+          }
+        }
+        db.prepare(`
+          INSERT INTO review_xp_claims (user_id, target_type, target_id, rating_xp_claimed, text_xp_claimed)
+          VALUES (?, ?, ?, MAX(?, 5), 35)
+          ON CONFLICT(user_id, target_type, target_id) DO UPDATE SET
+            rating_xp_claimed = MAX(rating_xp_claimed, 5),
+            text_xp_claimed = 35,
+            updated_at = datetime('now')
+        `).run(review.user_id, review.target_type, review.target_id, alreadyPaid);
+      }
+    }
+
+    db.prepare(`
+      INSERT INTO moderation_actions (id, moderator_id, target_user_id, action_type, details)
+      VALUES (?, ?, ?, 'approve_review', ?)
+    `).run(
+      'mod_' + crypto.randomUUID().slice(0, 8),
+      req.user!.id,
+      review.user_id,
+      `Одобрена рецензия на «${targetTitle}» (${review.total_score}/90)`
+    );
+  })();
+
+  createNotificationRecord({
+    recipientUserId: review.user_id,
+    actor: req.user!,
+    type: 'review_approved',
+    targetType: 'review',
+    targetId: review.id,
+    targetTitle: `Рецензия на «${targetTitle}» одобрена`,
+    targetLink: '/reviews',
+    excerpt:
+      xpAwarded > 0
+        ? `Ваша рецензия (${review.total_score}/90) опубликована в общей ленте. Начислено +${xpAwarded} XP.`
+        : `Ваша рецензия (${review.total_score}/90) опубликована в общей ленте.`,
+    allowSelf: true,
+  });
+
+  await flushCloudBackupAndRespond(res, { ok: true, status: 'approved', xp_awarded: xpAwarded });
+});
+
+// Admin & Moderator: Reject Text Review (with reason, 0 text XP, notifies author)
+app.post('/api/admin/moderation/reviews/:id/reject', requireAdminOrMod, async (req: AuthRequest, res: Response) => {
+  const review = db.prepare('SELECT * FROM reviews WHERE id = ?').get(req.params.id) as any;
+  if (!review || !review.has_text) {
+    res.status(404).json({ error: 'Текстовая рецензия не найдена.' });
+    return;
+  }
+
+  const reason = normalizeMultilineText(req.body?.reason, 500) || 'Рецензия не соответствует правилам публикации.';
+  const metaMaps = getReviewTargetMetadataMap();
+  const meta = resolveReviewTargetMeta(review.target_type, review.target_id, metaMaps);
+  const targetTitle = meta?.title || review.target_id;
+
+  db.transaction(() => {
+    db.prepare(`
+      UPDATE reviews
+      SET status = 'rejected',
+          rejection_reason = ?,
+          moderated_by = ?,
+          moderated_at = datetime('now'),
+          updated_at = datetime('now')
+      WHERE id = ?
+    `).run(reason, req.user!.id, review.id);
+
+    db.prepare(`
+      INSERT INTO moderation_actions (id, moderator_id, target_user_id, action_type, details)
+      VALUES (?, ?, ?, 'reject_review', ?)
+    `).run(
+      'mod_' + crypto.randomUUID().slice(0, 8),
+      req.user!.id,
+      review.user_id,
+      `Отклонена рецензия на «${targetTitle}»: ${reason}`
+    );
+  })();
+
+  createNotificationRecord({
+    recipientUserId: review.user_id,
+    actor: req.user!,
+    type: 'review_rejected',
+    targetType: 'review',
+    targetId: review.id,
+    targetTitle: `Рецензия на «${targetTitle}» отклонена`,
+    targetLink: '/profile?tab=reviews',
+    excerpt: `Причина: ${reason}. Вы можете отредактировать текст и отправить повторно.`,
+    allowSelf: true,
+  });
+
+  await flushCloudBackupAndRespond(res, { ok: true, status: 'rejected', rejection_reason: reason });
+});
+
+// ----------------------------------------------------------------------------
 // API STRICT 404 & ERROR HANDLER (Ensures API routes NEVER return HTML <!DOCTYPE html>)
 // ----------------------------------------------------------------------------
 
@@ -9770,12 +11000,6 @@ app.use('/api', (err: any, _req: Request, res: Response, _next: NextFunction) =>
   console.error('[API Server Error]:', err);
   res.status(err.status || 500).json({ error: err.message || 'Internal server error' });
 });
-
-// ----------------------------------------------------------------------------
-// SEO: DYNAMIC ROBOTS.TXT & SITEMAP.XML
-// ----------------------------------------------------------------------------
-
-const SITE_CANONICAL_ORIGIN = 'https://apostlesofdeathmarried.ru';
 
 function escapeXmlValue(str: string): string {
   return String(str)
@@ -9820,6 +11044,7 @@ app.get('/sitemap.xml', (_req: Request, res: Response) => {
   const urls: Array<{ loc: string; lastmod?: string; changefreq: string; priority: string }> = [
     { loc: `${SITE_CANONICAL_ORIGIN}/`, changefreq: 'weekly', priority: '1.0' },
     { loc: `${SITE_CANONICAL_ORIGIN}/archive`, changefreq: 'weekly', priority: '0.9' },
+    { loc: `${SITE_CANONICAL_ORIGIN}/reviews`, changefreq: 'daily', priority: '0.9' },
     { loc: `${SITE_CANONICAL_ORIGIN}/community`, changefreq: 'daily', priority: '0.8' },
     { loc: `${SITE_CANONICAL_ORIGIN}/creations`, changefreq: 'daily', priority: '0.8' },
     { loc: `${SITE_CANONICAL_ORIGIN}/games`, changefreq: 'weekly', priority: '0.7' },

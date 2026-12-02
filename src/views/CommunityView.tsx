@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useI18n } from '../context/I18nContext.js';
 import { useAuth, authFetch } from '../context/AuthContext.js';
-import { Post, PostCategory, Comment } from '../types/index.js';
+import { Post, PostCategory, Comment, SiteNewsItem } from '../types/index.js';
 import { safeJson } from '../utils/logic.js';
 import { prepareAndUploadMedia } from '../utils/mediaCompression.js';
 import { formatHandle, renderEquippedBadge, renderEquippedTitle } from '../utils/cosmetics.js';
@@ -9,6 +9,7 @@ import { RulesModal, hasAcceptedRules } from '../components/RulesModal.js';
 import { dispatchAchievementUnlocked } from '../components/AchievementToast.js';
 import { ProxiedImage } from '../components/ProxiedMedia.js';
 import { GothicSectionDivider } from '../components/GothicOrnament.js';
+import { ReactionBar } from '../components/ReactionBar.js';
 import {
   MessageSquare,
   Clock,
@@ -32,6 +33,7 @@ import {
   Edit2,
   UserCheck,
   UserPlus,
+  Megaphone,
 } from 'lucide-react';
 
 const formatCommunityDate = (dateStr?: string) => {
@@ -47,6 +49,7 @@ export const CommunityView: React.FC = () => {
 
   const [categories, setCategories] = useState<PostCategory[]>([]);
   const [posts, setPosts] = useState<Post[]>([]);
+  const [siteNews, setSiteNews] = useState<SiteNewsItem[]>([]);
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [sort, setSort] = useState<'new' | 'popular' | 'discussed'>('new');
   const [search, setSearch] = useState('');
@@ -218,6 +221,17 @@ export const CommunityView: React.FC = () => {
 
   useEffect(() => {
     fetchCategories();
+    (async () => {
+      try {
+        const res = await authFetch('/api/news?limit=4');
+        const data = await safeJson<{ news?: SiteNewsItem[] }>(res, { news: [] });
+        if (res.ok && Array.isArray(data.news)) {
+          setSiteNews(data.news);
+        }
+      } catch {
+        // non-blocking
+      }
+    })();
   }, []);
 
   useEffect(() => {
@@ -956,34 +970,9 @@ export const CommunityView: React.FC = () => {
               )}
             </div>
 
-            {/* Reactions Bar — Strictly 2 reactions: Rose & Skull */}
-            <div className="flex items-center gap-2.5 pt-4 border-t border-white/[0.06] font-mono text-xs">
-              <button
-                type="button"
-                onClick={() => handleToggleReaction('rose')}
-                title="Роза"
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border transition-all cursor-pointer tabular-nums ${
-                  userReaction === 'rose'
-                    ? 'bg-[#821c2c]/30 border-[#a4283c] text-white'
-                    : 'bg-white/[0.04] border-white/[0.08] text-[#8e877e] hover:text-white hover:border-white/20'
-                }`}
-              >
-                <span>🌹</span>
-                <span>{activePost.rose_count ?? 0}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => handleToggleReaction('skull')}
-                title="Череп"
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border transition-all cursor-pointer tabular-nums ${
-                  userReaction === 'skull'
-                    ? 'bg-white/[0.16] border-white/40 text-white'
-                    : 'bg-white/[0.04] border-white/[0.08] text-[#8e877e] hover:text-white hover:border-white/20'
-                }`}
-              >
-                <span>💀</span>
-                <span>{activePost.skull_count ?? 0}</span>
-              </button>
+            {/* Unified 6-emoji Reactions Bar */}
+            <div className="pt-4 border-t border-white/[0.06]">
+              <ReactionBar targetType="post" targetId={activePost.id} />
             </div>
           </div>
 
@@ -1126,7 +1115,8 @@ export const CommunityView: React.FC = () => {
                           {cm.content}
                         </p>
 
-                        <div className="pl-0 sm:pl-9 pt-1 flex items-center gap-3 font-mono text-[10px]">
+                        <div className="pl-0 sm:pl-9 pt-1 flex flex-wrap items-center gap-3 font-mono text-[10px]">
+                          <ReactionBar targetType="comment" targetId={cm.id} compact />
                           <button
                             onClick={() => {
                               if (!user) openAuth('login');
@@ -1193,6 +1183,9 @@ export const CommunityView: React.FC = () => {
                               <p className="text-xs text-[#ded8ce] leading-relaxed pl-0 sm:pl-8 font-sans safe-text-wrap">
                                 {reply.content}
                               </p>
+                              <div className="pl-0 sm:pl-8 pt-0.5">
+                                <ReactionBar targetType="comment" targetId={reply.id} compact />
+                              </div>
                             </div>
                           ))}
                         </div>
@@ -1297,6 +1290,47 @@ export const CommunityView: React.FC = () => {
             </div>
           </div>
 
+          {/* Official Site News Strip with Unified Reactions */}
+          {siteNews.length > 0 && (selectedCategory === 'all' || officialCategories.some((c) => c.slug === selectedCategory)) && (
+            <div className="rounded-xl border border-[#821c2c]/35 bg-[#120d11]/90 p-4 sm:p-5 space-y-3">
+              <div className="flex items-center gap-2 font-mono text-[11px] uppercase tracking-[0.18em] text-[#e8909c]">
+                <Megaphone className="w-3.5 h-3.5" />
+                <span>{lang === 'ru' ? 'Официальные новости сайта' : 'Official Site News'}</span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {siteNews.map((item) => (
+                  <div
+                    key={item.id}
+                    className="rounded-lg border border-white/[0.08] bg-[#0d0c10]/90 p-3.5 space-y-2.5 flex flex-col justify-between"
+                  >
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-2 font-mono text-[10px] text-[#8e877e]">
+                        <span className="uppercase text-[#d88d9a]">
+                          {item.author_nickname ? `@${item.author_nickname}` : (lang === 'ru' ? 'Объявление' : 'News')}
+                        </span>
+                        <span>{formatCommunityDate(item.created_at)}</span>
+                      </div>
+                      <h3 className="font-display text-sm sm:text-base text-[#f2eee9] font-medium leading-snug">
+                        {item.title}
+                      </h3>
+                      <p className="text-xs text-[#b5ada2] leading-relaxed whitespace-pre-line line-clamp-3 font-sans">
+                        {item.message}
+                      </p>
+                    </div>
+                    <div className="pt-2 border-t border-white/[0.05]">
+                      <ReactionBar
+                        targetType="news"
+                        targetId={item.id}
+                        initialSummary={item.reactions}
+                        compact
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Post Items */}
           {loading ? (
             <div className="py-16 text-center font-mono text-xs text-[#8e877e]">
@@ -1374,14 +1408,6 @@ export const CommunityView: React.FC = () => {
                         <MessageSquare className="w-3.5 h-3.5" />
                         <span>{post.comments_count || 0}</span>
                       </div>
-                      <div className="flex items-center gap-1 text-[#c49298]" title="Роза">
-                        <span>🌹</span>
-                        <span>{post.rose_count ?? 0}</span>
-                      </div>
-                      <div className="flex items-center gap-1 text-[#9b948b]" title="Череп">
-                        <span>💀</span>
-                        <span>{post.skull_count ?? 0}</span>
-                      </div>
                       {user && (user.id === post.user_id || isStaff) && (
                         <button
                           type="button"
@@ -1396,6 +1422,14 @@ export const CommunityView: React.FC = () => {
                         </button>
                       )}
                     </div>
+                  </div>
+
+                  {/* Unified Reactions on topic card */}
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="pt-1"
+                  >
+                    <ReactionBar targetType="post" targetId={post.id} compact />
                   </div>
 
                   {/* Author footer */}

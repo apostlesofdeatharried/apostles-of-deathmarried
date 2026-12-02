@@ -52,6 +52,14 @@ export interface UserProfile {
   speed_track_wins?: number | null;
 }
 
+export interface RatingSummary {
+  avg_score: number | null;
+  ratings_count: number;
+  text_reviews_count: number;
+  tracks_avg_score?: number | null;
+  tracks_ratings_count?: number;
+}
+
 export interface Track {
   id: string;
   album_id?: string | null;
@@ -70,6 +78,7 @@ export interface Track {
   is_game_eligible?: number;
   album_title?: string;
   cover_url?: string;
+  rating_summary?: RatingSummary;
 }
 
 export interface StreamingLinks {
@@ -98,6 +107,7 @@ export interface Album {
   last_verified_at?: string;
   is_verified?: boolean;
   tracks?: Track[];
+  rating_summary?: RatingSummary;
 }
 
 export interface Single {
@@ -118,6 +128,7 @@ export interface Single {
   is_verified?: boolean;
   is_game_eligible?: number;
   sort_order: number;
+  rating_summary?: RatingSummary;
 }
 
 export interface Achievement {
@@ -261,7 +272,7 @@ export interface AppNotification {
   actor_nickname: string;
   actor_name: string;
   type: string;
-  target_type: 'post' | 'creation' | 'album' | 'single' | 'news' | 'achievement';
+  target_type: 'post' | 'creation' | 'album' | 'single' | 'news' | 'achievement' | 'review';
   target_id: string;
   target_title: string;
   target_link: string;
@@ -365,5 +376,83 @@ export interface PromoCodeAdminItem {
   expires_at?: string | null;
   uses_count?: number;
   created_at?: string;
+}
+
+export type ReactionTargetType = 'review' | 'post' | 'comment' | 'release_comment' | 'creation' | 'news';
+
+export interface ReactionSummary {
+  counts: Record<string, number>;
+  user_reactions: string[];
+  total: number;
+}
+
+export type ReviewTargetType = 'album' | 'single' | 'track';
+export type ReviewStatus = 'approved' | 'pending' | 'rejected';
+
+export interface ReviewCatalogItem {
+  target_type: ReviewTargetType;
+  target_id: string;
+  title: string;
+  subtitle?: string;
+  album_id?: string | null;
+  album_title?: string | null;
+  format_type?: 'album' | 'ep' | 'single' | 'track';
+  release_year?: number | null;
+  cover_url?: string;
+  audio_url?: string;
+  has_local_audio?: boolean;
+  duration_seconds?: number;
+  avg_score: number | null;
+  ratings_count: number;
+  text_reviews_count: number;
+  tracks_avg_score?: number | null;
+  tracks_ratings_count?: number;
+}
+
+export interface ReviewItem {
+  id: string;
+  user_id: string;
+  target_type: ReviewTargetType;
+  target_id: string;
+  c_lyrics: number;
+  c_structure: number;
+  c_sound: number;
+  c_charisma: number;
+  c_vibe: number;
+  total_score: number;
+  review_text: string;
+  has_text: boolean;
+  status: ReviewStatus;
+  rejection_reason?: string | null;
+  likes_count: number;
+  created_at: string;
+  updated_at: string;
+  author_nickname: string;
+  author_name: string;
+  author_avatar: string;
+  author_level: number;
+  author_frame?: string | null;
+  author_name_style?: string | null;
+  author_badge?: string | null;
+  author_title?: string | null;
+  target_title: string;
+  target_subtitle?: string | null;
+  target_cover_url?: string | null;
+  target_album_id?: string | null;
+  target_audio_url?: string | null;
+  target_has_local_audio?: boolean;
+  target_duration_seconds?: number;
+  target_release_year?: number | null;
+  reactions?: ReactionSummary;
+}
+
+export interface SiteNewsItem {
+  id: string;
+  title: string;
+  message: string;
+  link?: string;
+  author_nickname?: string;
+  created_at: string;
+  reactions?: ReactionSummary;
 }
 

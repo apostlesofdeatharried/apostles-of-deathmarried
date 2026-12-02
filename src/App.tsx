@@ -18,6 +18,7 @@ import { parseRoute, buildPath, safeJson, AppTab, ParsedRoute } from './utils/lo
 
 const HomeView = lazy(() => import('./views/HomeView.js').then((m) => ({ default: m.HomeView })));
 const ArchiveView = lazy(() => import('./views/ArchiveView.js').then((m) => ({ default: m.ArchiveView })));
+const ReviewsView = lazy(() => import('./views/ReviewsView.js').then((m) => ({ default: m.ReviewsView })));
 const GamesView = lazy(() => import('./views/GamesView.js').then((m) => ({ default: m.GamesView })));
 const CommunityView = lazy(() => import('./views/CommunityView.js').then((m) => ({ default: m.CommunityView })));
 const CreationsView = lazy(() => import('./views/CreationsView.js').then((m) => ({ default: m.CreationsView })));
@@ -39,6 +40,7 @@ const ViewSkeleton: React.FC = () => (
 const TAB_TITLES: Record<AppTab, string> = {
   home: 'apostles of deathmarried',
   archive: 'Дискография — apostles of deathmarried',
+  reviews: 'Рецензии — apostles of deathmarried',
   games: 'Игры — apostles of deathmarried',
   community: 'Сообщество — apostles of deathmarried',
   creations: 'Творчество — apostles of deathmarried',
@@ -86,7 +88,7 @@ function MainApp() {
   });
 
   const navigate = useCallback((tab: AppTab | string, profileNickname?: string) => {
-    const requestedTab = (['home', 'archive', 'games', 'community', 'creations', 'profile', 'admin'].includes(tab)
+    const requestedTab = (['home', 'archive', 'reviews', 'games', 'community', 'creations', 'profile', 'admin'].includes(tab)
       ? tab
       : 'home') as AppTab;
     const safeTab = requestedTab === 'admin' && !isAdminOrMod ? 'home' : requestedTab;
@@ -152,9 +154,11 @@ function MainApp() {
             ? 'creations'
             : targetType === 'album' || targetType === 'single'
               ? 'archive'
-              : targetType === 'achievement'
-                ? 'profile'
-                : 'home';
+              : targetType === 'review'
+                ? 'reviews'
+                : targetType === 'achievement'
+                  ? 'profile'
+                  : 'home';
 
       let tab: AppTab = fallbackTab;
       let profileNickname: string | undefined;
@@ -270,6 +274,7 @@ function MainApp() {
             <Suspense fallback={<ViewSkeleton />}>
               {route.tab === 'home' && <HomeView onNavigate={(tab) => navigate(tab)} />}
               {route.tab === 'archive' && <ArchiveView />}
+              {route.tab === 'reviews' && <ReviewsView />}
               {route.tab === 'games' && <GamesView />}
               {route.tab === 'community' && <CommunityView />}
               {route.tab === 'creations' && <CreationsView />}

@@ -1446,6 +1446,133 @@ export function ensureSchemaAndMigrations(targetDb: Database.Database = db) {
   } catch (err) {
     recordMigrationError('profiles:display_name_backfill', err);
   }
+
+  // --------------------------------------------------------------------------
+  // STAGE 3: 90-POINT REVIEWS, ANTI-ABUSE XP LEDGERS & UNIFIED 6-EMOJI REACTIONS
+  // Strictly additive & non-destructive (preserves all existing user/reaction rows).
+  // --------------------------------------------------------------------------
+  try {
+    targetDb.exec(`
+      CREATE TABLE IF NOT EXISTS reviews (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        target_type TEXT NOT NULL CHECK(target_type IN ('album', 'single', 'track')),
+        target_id TEXT NOT NULL,
+        c_lyrics INTEGER NOT NULL CHECK(c_lyrics BETWEEN 1 AND 10),
+        c_structure INTEGER NOT NULL CHECK(c_structure BETWEEN 1 AND 10),
+        c_sound INTEGER NOT NULL CHECK(c_sound BETWEEN 1 AND 10),
+        c_charisma INTEGER NOT NULL CHECK(c_charisma BETWEEN 1 AND 10),
+        c_vibe INTEGER NOT NULL CHECK(c_vibe BETWEEN 1 AND 10),
+        total_score INTEGER NOT NULL CHECK(total_score BETWEEN 6 AND 90),
+        review_text TEXT NOT NULL DEFAULT '',
+        has_text INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'approved' CHECK(status IN ('approved', 'pending', 'rejected')),
+        rejection_reason TEXT,
+        moderated_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+        moderated_at TEXT,
+        likes_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+        UNIQUE(user_id, target_type, target_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_reviews_target ON reviews(target_type, target_id);
+      CREATE INDEX IF NOT EXISTS idx_reviews_user ON reviews(user_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_reviews_status ON reviews(status, has_text, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS review_xp_claims (
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        target_type TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        rating_xp_claimed INTEGER NOT NULL DEFAULT 0,
+        text_xp_claimed INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY (user_id, target_type, target_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS review_support_xp_claims (
+        review_id TEXT NOT NULL,
+        supporter_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        xp_awarded INTEGER NOT NULL DEFAULT 2,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY (review_id, supporter_user_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_review_support_xp_review ON review_support_xp_claims(review_id);
+    `);
+  } catch (err) {
+    recordMigrationError('reviews:create_tables', err);
+  }
+
+  // Safely upgrade `reactions` to unified multi-emoji schema (`emoji` + UNIQUE(user_id, target_type, target_id, emoji))
+  // preserving 100% of existing rose/skull rows (rose -> 🥀, skull -> 💀) and keeping `reaction_type` for compatibility.
+  try {
+    const rxTableMeta = targetDb
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'reactions'")
+      .get() as { sql?: string } | undefined;
+    const rxCols = targetDb
+      .prepare('PRAGMA table_info(reactions)')
+      .all() as Array<{ name: string }>;
+    const hasEmojiCol = rxCols.some((c) => c.name === 'emoji');
+    const tableSql = String(rxTableMeta?.sql || '');
+    const hasMultiEmojiUnique = /UNIQUE\s*\(\s*user_id\s*,\s*target_type\s*,\s*target_id\s*,\s*emoji\s*\)/i.test(tableSql);
+
+    if (rxCols.length > 0 && (!hasEmojiCol || !hasMultiEmojiUnique)) {
+      const fkWasOn = Boolean(targetDb.pragma('foreign_keys', { simple: true }));
+      if (fkWasOn) targetDb.pragma('foreign_keys = OFF');
+      try {
+        targetDb.transaction(() => {
+          targetDb.exec(`
+            DROP TABLE IF EXISTS reactions_unified_tmp;
+            CREATE TABLE reactions_unified_tmp (
+              id TEXT PRIMARY KEY,
+              user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+              target_type TEXT NOT NULL,
+              target_id TEXT NOT NULL,
+              emoji TEXT NOT NULL DEFAULT '🥀',
+              reaction_type TEXT NOT NULL DEFAULT 'rose',
+              created_at TEXT NOT NULL DEFAULT (datetime('now')),
+              UNIQUE(user_id, target_type, target_id, emoji)
+            );
+          `);
+
+          const emojiSelectExpr = hasEmojiCol
+            ? `CASE
+                WHEN emoji IS NOT NULL AND trim(emoji) <> '' THEN emoji
+                WHEN reaction_type = 'skull' THEN '💀'
+                ELSE '🥀'
+              END`
+            : `CASE
+                WHEN reaction_type = 'skull' THEN '💀'
+                ELSE '🥀'
+              END`;
+
+          targetDb.exec(`
+            INSERT OR IGNORE INTO reactions_unified_tmp (id, user_id, target_type, target_id, emoji, reaction_type, created_at)
+            SELECT
+              COALESCE(NULLIF(CAST(id AS TEXT), ''), 'rx_' || lower(hex(randomblob(6)))),
+              user_id,
+              target_type,
+              target_id,
+              ${emojiSelectExpr},
+              COALESCE(NULLIF(CAST(reaction_type AS TEXT), ''), 'rose'),
+              COALESCE(NULLIF(CAST(created_at AS TEXT), ''), datetime('now'))
+            FROM reactions;
+            DROP TABLE reactions;
+            ALTER TABLE reactions_unified_tmp RENAME TO reactions;
+          `);
+        })();
+      } finally {
+        if (fkWasOn) targetDb.pragma('foreign_keys = ON');
+      }
+    }
+
+    targetDb.exec(`
+      CREATE INDEX IF NOT EXISTS idx_reactions_target ON reactions(target_type, target_id);
+      CREATE INDEX IF NOT EXISTS idx_reactions_user_target ON reactions(user_id, target_type, target_id);
+    `);
+  } catch (err) {
+    recordMigrationError('reactions:unified_emoji_upgrade', err);
+  }
 }
 
 export function initDatabase() {

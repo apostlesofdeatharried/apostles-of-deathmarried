@@ -46,6 +46,10 @@ function getNotificationActionText(n: AppNotification): { nativeTitle: string; v
       return { nativeTitle: `Новости сайта: ${n.target_title}`, verb: 'Новости и обновления сайта', hideActorPrefix: true };
     case 'achievement':
       return { nativeTitle: `Достижение получено: ${n.target_title}`, verb: 'Достижение получено', hideActorPrefix: true };
+    case 'review_approved':
+      return { nativeTitle: n.target_title, verb: 'Рецензия одобрена', hideActorPrefix: true };
+    case 'review_rejected':
+      return { nativeTitle: n.target_title, verb: 'Рецензия отклонена', hideActorPrefix: true };
     default:
       return { nativeTitle: `${n.actor_name} ответил вам`, verb: 'ответил' };
   }
@@ -100,6 +104,8 @@ function targetTypeLabel(type: AppNotification['target_type']): string {
       return 'Новости';
     case 'achievement':
       return 'Достижение';
+    case 'review':
+      return 'Рецензия';
     default:
       return 'Ответ';
   }

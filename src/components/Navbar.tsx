@@ -80,6 +80,7 @@ export const Navbar: React.FC<NavbarProps> = ({ currentTab, onSelectTab }) => {
   const navItems = [
     { id: 'home', label: t('navHome') },
     { id: 'archive', label: t('navArchive') },
+    { id: 'reviews', label: t('navReviews') },
     { id: 'games', label: t('navGames') },
     { id: 'community', label: t('navCommunity') },
     { id: 'creations', label: t('navCreations') },
@@ -128,7 +129,7 @@ export const Navbar: React.FC<NavbarProps> = ({ currentTab, onSelectTab }) => {
             </button>
 
             {/* Desktop Navigation */}
-            <nav className="hidden xl:flex items-center gap-4 2xl:gap-5 shrink-0" aria-label="Main Navigation">
+            <nav className="hidden xl:flex items-center gap-3 2xl:gap-5 shrink-0" aria-label="Main Navigation">
               {navItems.map((item) => {
                 const isActive = currentTab === item.id;
                 return (

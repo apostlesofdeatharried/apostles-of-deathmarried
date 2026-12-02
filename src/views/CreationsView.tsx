@@ -9,6 +9,7 @@ import { RulesModal, hasAcceptedRules } from '../components/RulesModal.js';
 import { dispatchAchievementUnlocked } from '../components/AchievementToast.js';
 import { ProxiedImage, ProxiedAudio, ProxiedVideo } from '../components/ProxiedMedia.js';
 import { GothicSectionDivider } from '../components/GothicOrnament.js';
+import { ReactionBar } from '../components/ReactionBar.js';
 import {
   Sparkles,
   Search,
@@ -821,41 +822,13 @@ export const CreationsView: React.FC = () => {
                       {formatHandle(creation.author_nickname)}
                     </span>
                   </button>
+                </div>
 
-                  <div className="flex items-center gap-1.5 shrink-0 tabular-nums">
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleReactCreation(creation.id, 'rose');
-                      }}
-                      title="Роза"
-                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border transition-colors cursor-pointer ${
-                        creation.user_reaction === 'rose'
-                          ? 'bg-[#821c2c]/30 border-[#a4283c] text-white'
-                          : 'bg-white/[0.03] border-white/[0.07] text-[#c49298] hover:border-white/20 hover:text-white'
-                      }`}
-                    >
-                      <span>🌹</span>
-                      <span>{creation.rose_count ?? 0}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleReactCreation(creation.id, 'skull');
-                      }}
-                      title="Череп"
-                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border transition-colors cursor-pointer ${
-                        creation.user_reaction === 'skull'
-                          ? 'bg-white/[0.16] border-white/40 text-white'
-                          : 'bg-white/[0.03] border-white/[0.07] text-[#8e877e] hover:border-white/20 hover:text-white'
-                      }`}
-                    >
-                      <span>💀</span>
-                      <span>{creation.skull_count ?? 0}</span>
-                    </button>
-                  </div>
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="pt-2 border-t border-white/[0.04]"
+                >
+                  <ReactionBar targetType="creation" targetId={creation.id} compact />
                 </div>
               </div>
             </div>
@@ -1032,32 +1005,6 @@ export const CreationsView: React.FC = () => {
                       <Bookmark className={`w-3.5 h-3.5 ${isFavorited ? 'fill-current text-[#f2eee9]' : ''}`} />
                       <span>{isFavorited ? t('favoritedBtn') : t('favoriteBtn')}</span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => handleReactCreation(activeCreation.id, 'rose')}
-                      title="Роза"
-                      className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border font-mono text-xs transition-colors cursor-pointer tabular-nums ${
-                        userReaction === 'rose'
-                          ? 'bg-[#821c2c]/30 border-[#a4283c] text-white'
-                          : 'bg-white/[0.04] border-white/[0.08] text-[#8e877e] hover:text-white'
-                      }`}
-                    >
-                      <span>🌹</span>
-                      <span>{activeCreation.rose_count ?? 0}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleReactCreation(activeCreation.id, 'skull')}
-                      title="Череп"
-                      className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border font-mono text-xs transition-colors cursor-pointer tabular-nums ${
-                        userReaction === 'skull'
-                          ? 'bg-white/[0.16] border-white/40 text-white'
-                          : 'bg-white/[0.04] border-white/[0.08] text-[#8e877e] hover:text-white'
-                      }`}
-                    >
-                      <span>💀</span>
-                      <span>{activeCreation.skull_count ?? 0}</span>
-                    </button>
                   </div>
                 </div>
                 {activeCreation.description && (
@@ -1065,6 +1012,9 @@ export const CreationsView: React.FC = () => {
                     {activeCreation.description}
                   </p>
                 )}
+                <div className="pt-2">
+                  <ReactionBar targetType="creation" targetId={activeCreation.id} />
+                </div>
               </div>
 
               {/* Comments on creation */}
@@ -1161,7 +1111,8 @@ export const CreationsView: React.FC = () => {
                             <p className="text-xs text-[#ded8ce] leading-relaxed">
                               {cm.content}
                             </p>
-                            <div className="pt-1 flex items-center gap-3 font-mono text-[10px]">
+                            <div className="pt-1 flex flex-wrap items-center gap-3 font-mono text-[10px]">
+                              <ReactionBar targetType="comment" targetId={cm.id} compact />
                               <button
                                 type="button"
                                 onClick={() => {
@@ -1209,6 +1160,9 @@ export const CreationsView: React.FC = () => {
                                     </div>
                                   </div>
                                   <p className="text-xs text-[#ded8ce] leading-relaxed">{rep.content}</p>
+                                  <div className="pt-0.5">
+                                    <ReactionBar targetType="comment" targetId={rep.id} compact />
+                                  </div>
                                 </div>
                               ))}
                             </div>

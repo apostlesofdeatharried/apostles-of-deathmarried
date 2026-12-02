@@ -7,14 +7,23 @@ import { BrowserNotificationsControl } from '../components/NotificationCenter.js
 import { dispatchAchievementUnlocked } from '../components/AchievementToast.js';
 import { ProxiedImage } from '../components/ProxiedMedia.js';
 import { GothicCornerOrnaments } from '../components/GothicOrnament.js';
+import { ReactionBar } from '../components/ReactionBar.js';
+import {
+  ReviewEditorModal,
+  ReviewEditorTarget,
+  ExistingUserReview,
+} from '../components/ReviewEditorModal.js';
+import type { ReviewItem } from '../types/index.js';
 import {
   calculateLevelFromXp,
   safeJson,
   parsePrivacySettings,
   formatXpTransactionLabel,
   getStreakBonusPercent,
+  REVIEW_CRITERIA,
   type PrivacySettings,
 } from '../utils/logic.js';
+import { formatReviewDate, getScoreVisualStyle } from '../utils/reviewTheme.js';
 import { prepareAndUploadMedia } from '../utils/mediaCompression.js';
 import {
   RARITY_CONFIG,
@@ -54,13 +63,19 @@ import {
   UserCheck,
   UserPlus,
   X,
+  Star,
+  Edit2,
+  Disc3,
+  Music,
+  FileText,
+  Zap,
 } from 'lucide-react';
 
 interface ProfileViewProps {
   targetNickname?: string;
 }
 
-type ProfileTab = 'overview' | 'achievements' | 'community' | 'history' | 'inventory' | 'settings';
+type ProfileTab = 'overview' | 'achievements' | 'reviews' | 'community' | 'history' | 'inventory' | 'settings';
 type AchTierFilter = 'all' | 'easy' | 'medium' | 'hard';
 type AchStatusFilter = 'all' | 'unlocked' | 'in_progress' | 'locked';
 
@@ -86,7 +101,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
   const [activeTab, setActiveTab] = useState<ProfileTab>(() => {
     try {
       const p = new URLSearchParams(window.location.search).get('tab');
-      if (p === 'overview' || p === 'achievements' || p === 'community' || p === 'history' || p === 'inventory' || p === 'settings') {
+      if (p === 'overview' || p === 'achievements' || p === 'reviews' || p === 'community' || p === 'history' || p === 'inventory' || p === 'settings') {
         return p;
       }
     } catch {}
@@ -106,6 +121,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
   const [historyHidden, setHistoryHidden] = useState(false);
   const [xpTransactions, setXpTransactions] = useState<any[]>([]);
   const [gameAttempts, setGameAttempts] = useState<any[]>([]);
+
+  // User Reviews state
+  const [profileReviews, setProfileReviews] = useState<ReviewItem[]>([]);
+  const [reviewsLoading, setReviewsLoading] = useState(false);
+  const [reviewsError, setReviewsError] = useState<string | null>(null);
+  const [editingReviewTarget, setEditingReviewTarget] = useState<ReviewEditorTarget | null>(null);
+  const [editingReviewExisting, setEditingReviewExisting] = useState<ExistingUserReview | null>(null);
 
   // Achievement filters
   const [achTier, setAchTier] = useState<AchTierFilter>('all');
@@ -227,6 +249,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
       if (
         nextTab === 'overview' ||
         nextTab === 'achievements' ||
+        nextTab === 'reviews' ||
         nextTab === 'community' ||
         nextTab === 'history' ||
         nextTab === 'inventory' ||
@@ -285,6 +308,35 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
       fetchHistory();
     }
   }, [activeTab, profile, fetchHistory]);
+
+  // Load user's reviews when viewing profile
+  const fetchProfileReviews = useCallback(async () => {
+    if (!profile?.id) return;
+    setReviewsLoading(true);
+    setReviewsError(null);
+    try {
+      const res = await authFetch(
+        `/api/reviews?user_id=${encodeURIComponent(profile.id)}&sort=new&limit=60`,
+        { cache: 'no-store' }
+      );
+      const data = await safeJson<{ reviews?: ReviewItem[]; error?: string }>(res, { reviews: [] });
+      if (!res.ok) {
+        setReviewsError(data?.error || (lang === 'ru' ? 'Не удалось загрузить рецензии.' : 'Failed to load reviews.'));
+      } else {
+        setProfileReviews(Array.isArray(data.reviews) ? data.reviews : []);
+      }
+    } catch {
+      setReviewsError(lang === 'ru' ? 'Ошибка сети при загрузке рецензий.' : 'Network error loading reviews.');
+    } finally {
+      setReviewsLoading(false);
+    }
+  }, [profile?.id, lang]);
+
+  useEffect(() => {
+    if (profile?.id && (activeTab === 'reviews' || profileReviews.length === 0)) {
+      fetchProfileReviews();
+    }
+  }, [profile?.id, activeTab, fetchProfileReviews]);
 
   const handleToggleFollow = async () => {
     if (!user) {
@@ -773,6 +825,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
       id: 'achievements',
       label: `${lang === 'ru' ? 'Достижения' : 'Achievements'} (${unlockedCount}/${allAchievements.length})`,
       icon: <Trophy className="w-3.5 h-3.5" />,
+    },
+    {
+      id: 'reviews',
+      label: `${lang === 'ru' ? 'Рецензии' : 'Reviews'}${profileReviews.length > 0 ? ` (${profileReviews.length})` : ''}`,
+      icon: <Star className="w-3.5 h-3.5" />,
     },
     {
       id: 'community',
@@ -1673,6 +1730,248 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
         </div>
       )}
 
+      {/* TAB: РЕЦЕНЗИИ ПОЛЬЗОВАТЕЛЯ */}
+      {activeTab === 'reviews' && (() => {
+        const ratingsCount = profileReviews.length;
+        const textCount = profileReviews.filter((r) => r.has_text && (r.status === 'approved' || isOwnProfile)).length;
+        const avgGiven =
+          ratingsCount > 0
+            ? Math.round((profileReviews.reduce((s, r) => s + Number(r.total_score || 0), 0) / ratingsCount) * 10) / 10
+            : null;
+        return (
+          <div className="space-y-4">
+            {/* Summary strip */}
+            <div className="rounded-lg border border-white/[0.08] bg-[#0e0d12] p-4 flex flex-wrap items-center justify-between gap-4">
+              <div className="flex flex-wrap items-center gap-5 font-mono text-xs tabular-nums">
+                <div>
+                  <div className="text-[10px] uppercase tracking-wider text-[#736c64]">
+                    {lang === 'ru' ? 'Всего оценок' : 'Ratings'}
+                  </div>
+                  <div className="text-lg font-semibold text-[#f2eee9]">{ratingsCount}</div>
+                </div>
+                <div>
+                  <div className="text-[10px] uppercase tracking-wider text-[#736c64]">
+                    {lang === 'ru' ? 'С рецензией' : 'Written'}
+                  </div>
+                  <div className="text-lg font-semibold text-[#e8909c]">{textCount}</div>
+                </div>
+                <div>
+                  <div className="text-[10px] uppercase tracking-wider text-[#736c64]">
+                    {lang === 'ru' ? 'Средний балл' : 'Avg Score'}
+                  </div>
+                  <div className="text-lg font-semibold text-[#f2eee9]">
+                    {avgGiven !== null ? `${avgGiven} / 90` : '—'}
+                  </div>
+                </div>
+              </div>
+
+              {isOwnProfile && (
+                <button
+                  type="button"
+                  onClick={() => window.dispatchEvent(new CustomEvent('navigate-tab', { detail: 'reviews' }))}
+                  className="aod-crimson-sheen inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#5a1622]/75 hover:bg-[#721b2b] border border-[#a82b3e]/70 font-mono text-[11px] uppercase tracking-wider text-ivory cursor-pointer"
+                >
+                  <Star className="w-3.5 h-3.5" />
+                  <span>{lang === 'ru' ? 'Оценить релиз / трек' : 'Rate Release / Track'}</span>
+                </button>
+              )}
+            </div>
+
+            {reviewsLoading ? (
+              <div className="rounded-lg border border-white/[0.08] bg-[#0e0d12] py-12 flex items-center justify-center gap-2 font-mono text-xs text-[#8e877e]">
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>{lang === 'ru' ? 'Загрузка рецензий...' : 'Loading reviews...'}</span>
+              </div>
+            ) : reviewsError ? (
+              <div className="rounded-lg border border-[#8a2a38]/50 bg-[#1a0e12] py-8 px-4 text-center space-y-3">
+                <p className="text-xs text-[#f5c6cb]">{reviewsError}</p>
+                <button
+                  type="button"
+                  onClick={fetchProfileReviews}
+                  className="px-3.5 py-1.5 rounded bg-white/[0.08] hover:bg-white/[0.15] border border-white/[0.12] font-mono text-[11px] text-[#f2eee9] cursor-pointer"
+                >
+                  {lang === 'ru' ? 'Повторить' : 'Retry'}
+                </button>
+              </div>
+            ) : profileReviews.length === 0 ? (
+              <div className="rounded-lg border border-white/[0.08] bg-[#0e0d12] py-12 px-4 text-center space-y-2">
+                <Star className="w-7 h-7 text-[#6b1826] mx-auto" />
+                <p className="text-sm text-[#a39b8b]">
+                  {lang === 'ru'
+                    ? 'Пользователь ещё не оценивал релизы и треки.'
+                    : 'No release or track reviews yet.'}
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3.5">
+                {profileReviews.map((rev) => {
+                  const scoreStyle = getScoreVisualStyle(rev.total_score);
+                  const typeLabel =
+                    rev.target_type === 'album'
+                      ? lang === 'ru' ? 'Альбом / EP' : 'Album / EP'
+                      : rev.target_type === 'single'
+                        ? lang === 'ru' ? 'Сингл' : 'Single'
+                        : lang === 'ru' ? 'Трек' : 'Track';
+                  const hasVisibleText = Boolean(rev.review_text && rev.review_text.trim().length > 0);
+                  return (
+                    <article
+                      key={rev.id}
+                      className="rounded-xl border border-white/[0.08] bg-[#100f13] p-4 sm:p-5 space-y-3.5"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="w-12 h-12 rounded-md overflow-hidden border border-white/[0.1] bg-black shrink-0 flex items-center justify-center">
+                            {rev.target_cover_url ? (
+                              <ProxiedImage
+                                src={rev.target_cover_url}
+                                alt={rev.target_title}
+                                loading="lazy"
+                                className="w-full h-full object-cover"
+                              />
+                            ) : rev.target_type === 'album' ? (
+                              <Disc3 className="w-5 h-5 text-[#736c64]" />
+                            ) : (
+                              <Music className="w-5 h-5 text-[#736c64]" />
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] uppercase text-[#8e877e]">
+                              <span className="px-1.5 py-0.5 rounded bg-white/[0.05] border border-white/[0.08] text-[#c5beb2]">
+                                {typeLabel}
+                              </span>
+                              {rev.has_text ? (
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#5a1622]/25 border border-[#821c2c]/45 text-[#e8909c]">
+                                  <FileText className="w-2.5 h-2.5" />
+                                  {lang === 'ru' ? 'Рецензия' : 'Review'}
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/[0.04] border border-white/[0.08] text-[#a39b8b]">
+                                  <Zap className="w-2.5 h-2.5" />
+                                  {lang === 'ru' ? 'Быстрая оценка' : 'Quick Rating'}
+                                </span>
+                              )}
+                              {isOwnProfile && rev.has_text && rev.status === 'pending' && (
+                                <span className="px-1.5 py-0.5 rounded bg-amber-950/60 border border-amber-600/40 text-amber-200">
+                                  {lang === 'ru' ? 'На модерации' : 'Pending'}
+                                </span>
+                              )}
+                              {isOwnProfile && rev.has_text && rev.status === 'approved' && (
+                                <span className="px-1.5 py-0.5 rounded bg-emerald-950/60 border border-emerald-600/40 text-emerald-200">
+                                  {lang === 'ru' ? 'Опубликовано' : 'Published'}
+                                </span>
+                              )}
+                              {isOwnProfile && rev.status === 'rejected' && (
+                                <span className="px-1.5 py-0.5 rounded bg-red-950/60 border border-red-600/40 text-red-200">
+                                  {lang === 'ru' ? 'Отклонено' : 'Rejected'}
+                                </span>
+                              )}
+                            </div>
+                            <h3 className="font-title text-lg text-[#f2eee9] uppercase tracking-wide truncate mt-0.5">
+                              {rev.target_title}
+                            </h3>
+                            <div className="font-mono text-[10px] text-[#736c64] truncate">
+                              {rev.target_subtitle ? `${rev.target_subtitle} · ` : ''}
+                              {formatReviewDate(rev.created_at)}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <div className={`px-2.5 py-1.5 rounded-lg border text-center tabular-nums ${scoreStyle.badgeClass}`}>
+                            <div className="font-mono text-base font-bold leading-none">{rev.total_score}</div>
+                            <div className="font-mono text-[9px] opacity-75">/ 90</div>
+                          </div>
+                          {isOwnProfile && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingReviewTarget({
+                                  target_type: rev.target_type,
+                                  target_id: rev.target_id,
+                                  title: rev.target_title,
+                                  subtitle: rev.target_subtitle,
+                                  cover_url: rev.target_cover_url,
+                                  release_year: rev.target_release_year,
+                                });
+                                setEditingReviewExisting({
+                                  id: rev.id,
+                                  target_type: rev.target_type,
+                                  target_id: rev.target_id,
+                                  c_lyrics: rev.c_lyrics,
+                                  c_structure: rev.c_structure,
+                                  c_sound: rev.c_sound,
+                                  c_charisma: rev.c_charisma,
+                                  c_vibe: rev.c_vibe,
+                                  total_score: rev.total_score,
+                                  review_text: rev.review_text || '',
+                                  has_text: rev.has_text,
+                                  status: rev.status,
+                                  rejection_reason: rev.rejection_reason,
+                                });
+                              }}
+                              className="p-2 rounded-lg border border-white/[0.1] bg-white/[0.04] hover:bg-white/[0.1] text-[#c5beb2] hover:text-white cursor-pointer"
+                              title={lang === 'ru' ? 'Изменить оценку / рецензию' : 'Edit review'}
+                            >
+                              <Edit2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* 5 Criteria compact strip */}
+                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 font-mono text-[10px]">
+                        {REVIEW_CRITERIA.map((c) => {
+                          const val = (rev as any)[c.key] as number;
+                          return (
+                            <div
+                              key={c.key}
+                              className={`px-2 py-1 rounded border flex items-center justify-between gap-1 ${
+                                c.isMultiplier
+                                  ? 'bg-[#200c11]/70 border-[#821c2c]/45 text-[#f2c0c8]'
+                                  : 'bg-[#141318] border-white/[0.06] text-[#c5beb2]'
+                              }`}
+                            >
+                              <span className="truncate">{lang === 'ru' ? c.short_ru : c.short_en}</span>
+                              <strong className="tabular-nums text-white">{val}</strong>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {isOwnProfile && rev.status === 'rejected' && rev.rejection_reason && (
+                        <div className="rounded-lg border border-[#8a2a38]/50 bg-[#240b10]/80 px-3 py-2 text-xs text-[#f2b8c0]">
+                          <strong className="font-mono text-[10px] uppercase tracking-wider block mb-0.5 text-[#e8909c]">
+                            {lang === 'ru' ? 'Причина отклонения модератором:' : 'Moderator rejection reason:'}
+                          </strong>
+                          <span>{rev.rejection_reason}</span>
+                        </div>
+                      )}
+
+                      {hasVisibleText && (
+                        <p className="text-xs sm:text-sm text-[#ded8ce] leading-relaxed whitespace-pre-line font-sans safe-text-wrap">
+                          {rev.review_text}
+                        </p>
+                      )}
+
+                      {rev.status === 'approved' && (
+                        <div className="pt-2 border-t border-white/[0.05]">
+                          <ReactionBar
+                            targetType="review"
+                            targetId={rev.id}
+                            initialSummary={rev.reactions}
+                            compact
+                          />
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
       {/* TAB 4: ИСТОРИЯ XP (100% RUSSIAN + PRIVACY DEFAULT HIDDEN) */}
       {activeTab === 'history' && (
         <div className="space-y-4">
@@ -2356,6 +2655,21 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
         </div>
       )}
       </div>
+
+      {/* Review Edit Modal for Owner */}
+      <ReviewEditorModal
+        isOpen={editingReviewTarget !== null}
+        onClose={() => {
+          setEditingReviewTarget(null);
+          setEditingReviewExisting(null);
+        }}
+        initialTarget={editingReviewTarget}
+        initialExistingReview={editingReviewExisting}
+        onSaved={() => {
+          fetchProfileReviews();
+          refresh().catch(() => {});
+        }}
+      />
     </div>
   );
 };
