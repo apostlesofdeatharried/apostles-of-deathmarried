@@ -74,6 +74,11 @@ import {
   REACTION_TARGET_TYPE_SET,
   calculateReviewScore,
   validateReviewText,
+  DAILY_GAME_XP_CAP,
+  DAILY_SOCIAL_XP_CAP,
+  DAILY_LISTEN_XP_CAP,
+  DAILY_LISTEN_MAX_SECONDS,
+  LISTEN_XP_PER_10_MIN,
 } from './src/utils/logic.js';
 import {
   DAILY_SNIPPET_DURATION_SECONDS,
@@ -133,8 +138,18 @@ import {
   createSignedEmailVerificationToken,
   verifySignedEmailVerificationToken,
   normalizePromoCode,
+  ARCHIVED_ACHIEVEMENT_SLUGS,
+  maskSecretAchievementForApi,
   type EmailVerificationPurpose,
 } from './server/accountSecurity.js';
+import {
+  recordQuestProgress,
+  getUserQuestsState,
+  getClaimableQuestsCount,
+  claimQuestReward,
+  getMoscowDateKey,
+  type QuestPeriodType,
+} from './server/quests.js';
 import { sendVerificationCodeEmail } from './server/emailService.js';
 
 const DUMMY_PASSWORD_HASH = bcrypt.hashSync('apostles_dummy_timing_guard_2026', 12);
@@ -193,8 +208,14 @@ app.use('/api', (req: Request, res: Response, next: NextFunction) => {
   next();
 });
 
-const STATELESS_POST_PATHS = new Set(['/api/upload/signed-url']);
+const STATELESS_POST_PATHS = new Set([
+  '/api/upload/signed-url',
+  '/api/auth/login',
+  '/api/listening/heartbeat',
+]);
 const MUTATING_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+let lastListeningCloudSyncAt = 0;
+const LISTENING_CLOUD_SYNC_INTERVAL_MS = 5 * 60 * 1000;
 
 async function flushCloudBackupAndRespond(
   res: Response,
@@ -267,7 +288,7 @@ app.use(async (req: Request, res: Response, next: NextFunction) => {
           return;
         }
         res.locals.cloudSyncPreChecked = true;
-      } else if (isApiRoute && (req.method === 'GET' || req.method === 'HEAD')) {
+      } else if (isApiRoute && (req.method === 'GET' || req.method === 'HEAD' || req.path === '/api/auth/login')) {
         await syncIfCloudNewer({ minIntervalMs: CLOUD_READ_SYNC_TTL_MS });
         res.locals.cloudSyncPreChecked = true;
       }
@@ -568,6 +589,12 @@ function hydrateSessionUserRow(row: any) {
   const { password_changed_at, featured_achievements_json, ...safeRow } = row;
   const totalXp = Number(safeRow.total_xp ?? safeRow.xp ?? 0);
   const { level: computedLevel } = calculateLevelFromXp(totalXp);
+  const preservedLevel = Math.max(Number(safeRow.level || 1), computedLevel);
+  const todayMsk = getMoscowDateKey();
+  const dailyListenSeconds =
+    safeRow.daily_listen_date === todayMsk ? Number(safeRow.daily_listen_seconds || 0) : 0;
+  const dailyListenXpAwarded =
+    safeRow.daily_listen_date === todayMsk ? Number(safeRow.daily_listen_xp_awarded || 0) : 0;
   return {
     ...safeRow,
     email_verified: Number(safeRow.email_verified || 0),
@@ -579,9 +606,21 @@ function hydrateSessionUserRow(row: any) {
       ? safeRow.display_name
       : safeRow.nickname,
     total_xp: totalXp,
-    level: computedLevel,
+    level: preservedLevel,
+    total_listen_seconds: Number(safeRow.total_listen_seconds || 0),
+    daily_listen_seconds: dailyListenSeconds,
+    daily_listen_xp_awarded: dailyListenXpAwarded,
     featured_achievements: parseFeaturedAchievements(featured_achievements_json),
   };
+}
+
+function ensureProfileExistsForUser(userId: string, nickname: string): void {
+  try {
+    db.prepare(`
+      INSERT OR IGNORE INTO profiles (user_id, display_name, avatar_url, level, xp, total_xp, daily_streak)
+      VALUES (?, ?, '', 1, 0, 0, 0)
+    `).run(userId, nickname);
+  } catch {}
 }
 
 function resolveUserFromToken(token: string) {
@@ -597,16 +636,17 @@ function resolveUserFromToken(token: string) {
       if (revoked) return null;
     } catch {}
 
-    const userRow = db.prepare(`
+    let userRow = db.prepare(`
       SELECT u.id as user_id, u.id, u.nickname, u.email, u.email_verified, u.accepted_rules, u.role_id, u.is_banned,
              u.password_changed_at, u.created_at as registered_at,
              p.display_name, p.avatar_url, p.bio, p.custom_status, p.favorite_track, p.level, p.xp, p.total_xp,
              p.daily_streak, p.is_private, p.notify_follows, p.notify_news,
              p.equipped_frame, p.equipped_banner,
              p.equipped_name_style, p.equipped_badge, p.equipped_title, p.equipped_theme, p.equipped_effect,
-             p.featured_achievements_json, p.username_changed_at
+             p.featured_achievements_json, p.username_changed_at,
+             p.total_listen_seconds, p.daily_listen_seconds, p.daily_listen_date, p.daily_listen_xp_awarded
       FROM users u
-      JOIN profiles p ON p.user_id = u.id
+      LEFT JOIN profiles p ON p.user_id = u.id
       WHERE u.id = ? OR u.nickname = ? COLLATE NOCASE
       ORDER BY CASE WHEN u.id = ? THEN 0 ELSE 1 END
       LIMIT 1
@@ -614,6 +654,19 @@ function resolveUserFromToken(token: string) {
 
     if (!userRow || userRow.is_banned) {
       return null;
+    }
+
+    if (userRow.display_name === null && userRow.xp === null) {
+      ensureProfileExistsForUser(userRow.id, userRow.nickname);
+      userRow = {
+        ...userRow,
+        display_name: userRow.nickname,
+        avatar_url: '',
+        level: 1,
+        xp: 0,
+        total_xp: 0,
+        daily_streak: 0,
+      };
     }
 
     // Invalidate tokens issued prior to a password reset
@@ -639,15 +692,19 @@ function resolveUserFromToken(token: string) {
            p.daily_streak, p.is_private, p.notify_follows, p.notify_news,
            p.equipped_frame, p.equipped_banner,
            p.equipped_name_style, p.equipped_badge, p.equipped_title, p.equipped_theme, p.equipped_effect,
-           p.featured_achievements_json, p.username_changed_at
+           p.featured_achievements_json, p.username_changed_at,
+           p.total_listen_seconds, p.daily_listen_seconds, p.daily_listen_date, p.daily_listen_xp_awarded
     FROM sessions s
     JOIN users u ON u.id = s.user_id
-    JOIN profiles p ON p.user_id = u.id
+    LEFT JOIN profiles p ON p.user_id = u.id
     WHERE s.token = ? AND datetime(s.expires_at) > datetime('now')
   `).get(token) as any;
 
   if (!session || session.is_banned) {
     return null;
+  }
+  if (session.display_name === null && session.xp === null) {
+    ensureProfileExistsForUser(session.id, session.nickname);
   }
   return hydrateSessionUserRow(session);
 }
@@ -1112,7 +1169,7 @@ app.post('/api/auth/register', authRateLimit, async (req: Request, res: Response
   );
 });
 
-app.post('/api/auth/login', authRateLimit, (req: Request, res: Response) => {
+app.post('/api/auth/login', authRateLimit, async (req: Request, res: Response) => {
   const rawLogin = req.body?.login ?? req.body?.nickname ?? req.body?.username ?? '';
   const password = req.body?.password ?? '';
   if (typeof rawLogin !== 'string' || typeof password !== 'string' || !rawLogin.trim() || !password) {
@@ -1124,15 +1181,16 @@ app.post('/api/auth/login', authRateLimit, (req: Request, res: Response) => {
   const normalizedHandle = normalizeUsername(trimmedInput);
   const normalizedMail = trimmedInput.toLowerCase();
 
-  const user = db.prepare(`
+  let user = db.prepare(`
     SELECT u.id, u.nickname, u.email, u.email_verified, u.password_hash, u.role_id, u.is_banned, u.ban_reason,
            u.failed_login_attempts, u.locked_until, u.created_at as registered_at,
            p.display_name, p.avatar_url, p.bio, p.custom_status, p.level, p.xp, p.total_xp,
            p.daily_streak, p.equipped_frame, p.equipped_banner, p.equipped_name_style,
            p.equipped_badge, p.equipped_title, p.equipped_theme, p.equipped_effect, p.featured_achievements_json,
-           p.username_changed_at
+           p.username_changed_at,
+           p.total_listen_seconds, p.daily_listen_seconds, p.daily_listen_date, p.daily_listen_xp_awarded
     FROM users u
-    JOIN profiles p ON p.user_id = u.id
+    LEFT JOIN profiles p ON p.user_id = u.id
     WHERE u.nickname = ? COLLATE NOCASE
        OR u.nickname = ? COLLATE NOCASE
        OR u.email = ? COLLATE NOCASE
@@ -1161,11 +1219,13 @@ app.post('/api/auth/login', authRateLimit, (req: Request, res: Response) => {
   if (!match) {
     const nextAttempts = Number(user.failed_login_attempts || 0) + 1;
     const lockout = computeLoginLockout(nextAttempts);
-    db.prepare(`
-      UPDATE users
-      SET failed_login_attempts = ?, locked_until = ?, updated_at = datetime('now')
-      WHERE id = ?
-    `).run(nextAttempts, lockout.lockedUntil, user.id);
+    try {
+      db.prepare(`
+        UPDATE users
+        SET failed_login_attempts = ?, locked_until = ?, updated_at = datetime('now')
+        WHERE id = ?
+      `).run(nextAttempts, lockout.lockedUntil, user.id);
+    } catch {}
 
     if (lockout.shouldLock) {
       res.status(429).json({
@@ -1185,11 +1245,29 @@ app.post('/api/auth/login', authRateLimit, (req: Request, res: Response) => {
     return;
   }
 
+  let dbMutatedOnLogin = false;
+
+  // Auto-heal missing profile row if legacy account lacked one
+  if (user.display_name === null && user.xp === null) {
+    ensureProfileExistsForUser(user.id, user.nickname);
+    user = {
+      ...user,
+      display_name: user.nickname,
+      avatar_url: '',
+      level: 1,
+      xp: 0,
+      total_xp: 0,
+      daily_streak: 0,
+    };
+    dbMutatedOnLogin = true;
+  }
+
   // Reset failed login counter on successful authentication
   if (user.failed_login_attempts || user.locked_until) {
     db.prepare(`
       UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE id = ?
     `).run(user.id);
+    dbMutatedOnLogin = true;
   }
 
   // Auto-elevate sushkanov097 to admin if needed
@@ -1200,16 +1278,27 @@ app.post('/api/auth/login', authRateLimit, (req: Request, res: Response) => {
   ) {
     db.prepare("UPDATE users SET role_id = 'admin', email = 'sushkanov097@gmail.com' WHERE id = ?").run(user.id);
     user.role_id = 'admin';
+    dbMutatedOnLogin = true;
   }
 
-  // Sync earned achievements server-side (never modifies XP)
-  evaluateUserAchievements(user.id);
+  // Sync earned achievements server-side (never modifies existing XP/level downward)
+  const unlockedOnLogin = evaluateUserAchievements(user.id);
+  if (unlockedOnLogin.length > 0) {
+    dbMutatedOnLogin = true;
+  }
 
   const token = issueSessionForUser(res, {
     id: user.id,
     nickname: user.nickname,
     role_id: user.role_id,
   });
+
+  // Best-effort cloud sync ONLY when meaningful DB state changed; never block/fail stateless HMAC login
+  if (dbMutatedOnLogin && isCloudStorageConfigured()) {
+    pushDatabaseBackupNow().catch((err) => {
+      console.warn('[CloudSync] Non-fatal login backup warning:', err);
+    });
+  }
 
   const {
     password_hash,
@@ -1221,6 +1310,8 @@ app.post('/api/auth/login', authRateLimit, (req: Request, res: Response) => {
 
   const totalXp = Number(cleanUser.total_xp ?? cleanUser.xp ?? 0);
   const { level: computedLevel } = calculateLevelFromXp(totalXp);
+  const preservedLevel = Math.max(Number(cleanUser.level || 1), computedLevel);
+  const todayMsk = getMoscowDateKey();
 
   res.json({
     user: {
@@ -1230,7 +1321,11 @@ app.post('/api/auth/login', authRateLimit, (req: Request, res: Response) => {
         ? cleanUser.display_name
         : cleanUser.nickname,
       total_xp: totalXp,
-      level: computedLevel,
+      level: preservedLevel,
+      total_listen_seconds: Number(cleanUser.total_listen_seconds || 0),
+      daily_listen_seconds: cleanUser.daily_listen_date === todayMsk ? Number(cleanUser.daily_listen_seconds || 0) : 0,
+      daily_listen_xp_awarded: cleanUser.daily_listen_date === todayMsk ? Number(cleanUser.daily_listen_xp_awarded || 0) : 0,
+      claimable_quests_count: getClaimableQuestsCount(db, user.id),
       featured_achievements: parseFeaturedAchievements(featured_achievements_json),
     },
     token,
@@ -1377,6 +1472,7 @@ app.get('/api/auth/me', async (req: Request, res: Response) => {
       following_count: counts.following_count || 0,
       posts_count: counts.posts_count || 0,
       creations_count: counts.creations_count || 0,
+      claimable_quests_count: getClaimableQuestsCount(db, user.id),
     },
     ...(upgradedToken ? { token: upgradedToken } : {}),
   });
@@ -1427,7 +1523,9 @@ function awardXpWithRef(params: {
 
   const nextXp = Number(prof.xp || 0) + safeAmount;
   const nextTotalXp = Number(prof.total_xp || 0) + safeAmount;
-  const { level } = calculateLevelFromXp(nextTotalXp);
+  const { level: computedLevel } = calculateLevelFromXp(nextTotalXp);
+  // NEVER lower an existing user's already-earned level
+  const level = Math.max(Number(prof.level || 1), computedLevel);
 
   db.prepare(`
     UPDATE profiles
@@ -1503,6 +1601,44 @@ function getMoscowDayStartSqliteUtc(): string {
   return new Date(utcStartMs).toISOString().slice(0, 19).replace('T', ' ');
 }
 
+const GAME_XP_SOURCES = ['guess_track', 'daily_quiz', 'guess_lyrics', 'reverse_track', 'speed_track'] as const;
+const SOCIAL_XP_SOURCES = ['comment', 'community_post', 'reaction_given'] as const;
+
+function getMoscowDayEarnedXp(userId: string, sources: readonly string[]): number {
+  if (!userId || sources.length === 0) return 0;
+  const dayStartUtc = getMoscowDayStartSqliteUtc();
+  const placeholders = sources.map(() => '?').join(', ');
+  const row = db
+    .prepare(`
+      SELECT COALESCE(SUM(amount), 0) as total
+      FROM xp_transactions
+      WHERE user_id = ?
+        AND source IN (${placeholders})
+        AND amount > 0
+        AND datetime(created_at) >= datetime(?)
+    `)
+    .get(userId, ...sources, dayStartUtc) as { total?: number } | undefined;
+  return Math.max(0, Number(row?.total || 0));
+}
+
+function clampDailyGameXp(userId: string, desiredXp: number): { amount: number; capReached: boolean } {
+  const safeDesired = Math.max(0, Math.round(Number(desiredXp) || 0));
+  if (safeDesired <= 0) return { amount: 0, capReached: false };
+  const earnedToday = getMoscowDayEarnedXp(userId, GAME_XP_SOURCES);
+  const remaining = Math.max(0, DAILY_GAME_XP_CAP - earnedToday);
+  const clamped = Math.min(safeDesired, remaining);
+  return { amount: clamped, capReached: clamped < safeDesired };
+}
+
+function clampDailySocialXp(userId: string, desiredXp: number): { amount: number; capReached: boolean } {
+  const safeDesired = Math.max(0, Math.round(Number(desiredXp) || 0));
+  if (safeDesired <= 0) return { amount: 0, capReached: false };
+  const earnedToday = getMoscowDayEarnedXp(userId, SOCIAL_XP_SOURCES);
+  const remaining = Math.max(0, DAILY_SOCIAL_XP_CAP - earnedToday);
+  const clamped = Math.min(safeDesired, remaining);
+  return { amount: clamped, capReached: clamped < safeDesired };
+}
+
 function canEarnDiscussionXp(userId: string, content: string): boolean {
   const nonWhitespaceLen = String(content || '').replace(/\s+/g, '').length;
   if (nonWhitespaceLen < 15) return false;
@@ -1517,16 +1653,8 @@ function canEarnDiscussionXp(userId: string, content: string): boolean {
   `).get(userId);
   if (recentReward) return false;
 
-  const dayStartUtc = getMoscowDayStartSqliteUtc();
-  const dailyRow = db.prepare(`
-    SELECT COUNT(*) as cnt FROM xp_transactions
-    WHERE user_id = ?
-      AND source IN ('community_post', 'comment')
-      AND amount > 0
-      AND datetime(created_at) >= datetime(?)
-  `).get(userId, dayStartUtc) as { cnt?: number } | undefined;
-
-  return Number(dailyRow?.cnt || 0) < 3;
+  const earnedSocialToday = getMoscowDayEarnedXp(userId, SOCIAL_XP_SOURCES);
+  return earnedSocialToday < DAILY_SOCIAL_XP_CAP;
 }
 
 function canEarnCreationXp(userId: string): boolean {
@@ -1974,7 +2102,8 @@ app.post('/api/archive/:releaseType/:releaseId/comments', requireAuth, async (re
 
   db.transaction(() => {
     const eligibleXp = canEarnDiscussionXp(req.user!.id, cleanContent);
-    xpAwardedAmount = eligibleXp ? 5 : 0;
+    const socialCap = eligibleXp ? clampDailySocialXp(req.user!.id, 4) : { amount: 0, capReached: false };
+    xpAwardedAmount = socialCap.amount;
 
     db.prepare(`
       INSERT INTO comments (id, user_id, album_id, single_id, content, parent_id, is_hidden, xp_awarded, xp_awarded_amount)
@@ -3378,6 +3507,7 @@ app.post('/api/games/guess-track/verify', async (req: AuthRequest, res: Response
   let streakBonusXp = 0;
   let streakBonusPercent = 0;
   let nextStreak = 0;
+  let dailyGameCapReached = false;
   let newlyUnlockedAchievements: UnlockedAchievementInfo[] = [];
 
   if (user) {
@@ -3386,7 +3516,9 @@ app.post('/api/games/guess-track/verify', async (req: AuthRequest, res: Response
       .get(user.id) as any;
     nextStreak = computeDailyStreak(prev?.last_active_date, todayMoscowDate, prev?.daily_streak || 0);
     const boosted = applyStreakBonusXp(baseXp, nextStreak);
-    xpEarned = boosted.totalXp;
+    const capped = clampDailyGameXp(user.id, boosted.totalXp);
+    xpEarned = capped.amount;
+    dailyGameCapReached = capped.capReached;
     streakBonusXp = boosted.bonusXp;
     streakBonusPercent = boosted.bonusPercent;
   }
@@ -3469,13 +3601,15 @@ app.post('/api/games/guess-track/verify', async (req: AuthRequest, res: Response
           ? (streakBonusPercent > 0 ? `Верный ответ (серия +${streakBonusPercent}%)` : 'Верный ответ')
           : (streakBonusPercent > 0 ? `Участие в раунде (серия +${streakBonusPercent}%)` : 'Участие в раунде');
 
-        awardXpWithRef({
-          userId: user.id,
-          amount: xpEarned,
-          source: 'guess_track',
-          details: txDetails,
-          referenceKey: `game:guess-track:${slotKey}:${user.id}`,
-        });
+        if (xpEarned > 0) {
+          awardXpWithRef({
+            userId: user.id,
+            amount: xpEarned,
+            source: 'guess_track',
+            details: txDetails,
+            referenceKey: `game:guess-track:${slotKey}:${user.id}`,
+          });
+        }
 
         db.prepare(`
           UPDATE profiles SET
@@ -3485,6 +3619,7 @@ app.post('/api/games/guess-track/verify', async (req: AuthRequest, res: Response
           WHERE user_id = ?
         `).run(nextStreak, todayMoscowDate, user.id);
 
+        recordQuestProgress(db, user.id, 'play_game', 1, 'guess-track');
         newlyUnlockedAchievements = evaluateUserAchievements(user.id);
       });
       saveTx.immediate();
@@ -3520,6 +3655,7 @@ app.post('/api/games/guess-track/verify', async (req: AuthRequest, res: Response
     streak_bonus_percent: streakBonusPercent,
     daily_streak: nextStreak,
     xp_earned: xpEarned,
+    daily_game_xp_cap_reached: dailyGameCapReached,
     track: trackInfo,
     challenge_date: slotKey,
     next_reset_at: nextResetAt,
@@ -3732,6 +3868,7 @@ app.post('/api/games/quiz/submit', async (req: AuthRequest, res: Response) => {
   let streakBonusXp = 0;
   let streakBonusPercent = 0;
   let nextStreak = 0;
+  let dailyGameCapReached = false;
   let newlyUnlockedAchievements: UnlockedAchievementInfo[] = [];
 
   if (user) {
@@ -3740,7 +3877,9 @@ app.post('/api/games/quiz/submit', async (req: AuthRequest, res: Response) => {
       .get(user.id) as any;
     nextStreak = computeDailyStreak(prev?.last_active_date, todayMoscowDate, prev?.daily_streak || 0);
     const boosted = applyStreakBonusXp(rawBaseXp, nextStreak);
-    totalXp = boosted.totalXp;
+    const capped = clampDailyGameXp(user.id, boosted.totalXp);
+    totalXp = capped.amount;
+    dailyGameCapReached = capped.capReached;
     streakBonusXp = boosted.bonusXp;
     streakBonusPercent = boosted.bonusPercent;
 
@@ -3803,13 +3942,15 @@ app.post('/api/games/quiz/submit', async (req: AuthRequest, res: Response) => {
             ? `Результат ${correctCount}/${total} (серия +${streakBonusPercent}%)`
             : `Результат ${correctCount}/${total}`;
 
-        awardXpWithRef({
-          userId: user.id,
-          amount: totalXp,
-          source: 'daily_quiz',
-          details: txDetails,
-          referenceKey: `game:daily-quiz:${cycleId}:${user.id}`,
-        });
+        if (totalXp > 0) {
+          awardXpWithRef({
+            userId: user.id,
+            amount: totalXp,
+            source: 'daily_quiz',
+            details: txDetails,
+            referenceKey: `game:daily-quiz:${cycleId}:${user.id}`,
+          });
+        }
 
         db.prepare(`
           UPDATE profiles SET
@@ -3819,6 +3960,7 @@ app.post('/api/games/quiz/submit', async (req: AuthRequest, res: Response) => {
           WHERE user_id = ?
         `).run(nextStreak, todayMoscowDate, user.id);
 
+        recordQuestProgress(db, user.id, 'play_game', 1, 'daily-quiz');
         newlyUnlockedAchievements = evaluateUserAchievements(user.id);
       });
       saveTx.immediate();
@@ -3854,6 +3996,7 @@ app.post('/api/games/quiz/submit', async (req: AuthRequest, res: Response) => {
     streak_bonus_percent: streakBonusPercent,
     daily_streak: nextStreak,
     total_xp: totalXp,
+    daily_game_xp_cap_reached: dailyGameCapReached,
     results,
     challenge_date: cycleId,
     next_reset_at: nextResetAt,
@@ -3883,6 +4026,7 @@ function recordMiniGameAttempt(params: {
   streakBonusXp: number;
   streakBonusPercent: number;
   nextStreak: number;
+  dailyGameCapReached?: boolean;
   newlyUnlockedAchievements: UnlockedAchievementInfo[];
 } {
   const { userId, gameId, xpSource, cycleId, isCorrect, baseXp, selectedValue, correctValue, details } = params;
@@ -3892,6 +4036,7 @@ function recordMiniGameAttempt(params: {
       streakBonusXp: 0,
       streakBonusPercent: 0,
       nextStreak: 0,
+      dailyGameCapReached: false,
       newlyUnlockedAchievements: [],
     };
   }
@@ -3901,7 +4046,8 @@ function recordMiniGameAttempt(params: {
     .get(userId) as any;
   const nextStreak = computeDailyStreak(prev?.last_active_date, todayMoscowDate, prev?.daily_streak || 0);
   const boosted = applyStreakBonusXp(baseXp, nextStreak);
-  const xpEarned = boosted.totalXp;
+  const capped = clampDailyGameXp(userId, boosted.totalXp);
+  const xpEarned = capped.amount;
   const score = isCorrect ? 100 : 0;
   let newlyUnlockedAchievements: UnlockedAchievementInfo[] = [];
   let duplicate = false;
@@ -3960,13 +4106,15 @@ function recordMiniGameAttempt(params: {
       ? (boosted.bonusPercent > 0 ? `Верный ответ (серия +${boosted.bonusPercent}%)` : 'Верный ответ')
       : (boosted.bonusPercent > 0 ? `Участие в раунде (серия +${boosted.bonusPercent}%)` : 'Участие в раунде');
 
-    awardXpWithRef({
-      userId,
-      amount: xpEarned,
-      source: xpSource,
-      details: txDetails,
-      referenceKey: `game:${gameId}:${cycleId}:${userId}`,
-    });
+    if (xpEarned > 0) {
+      awardXpWithRef({
+        userId,
+        amount: xpEarned,
+        source: xpSource,
+        details: txDetails,
+        referenceKey: `game:${gameId}:${cycleId}:${userId}`,
+      });
+    }
 
     db.prepare(`
       UPDATE profiles SET
@@ -3976,6 +4124,7 @@ function recordMiniGameAttempt(params: {
       WHERE user_id = ?
     `).run(nextStreak, todayMoscowDate, userId);
 
+    recordQuestProgress(db, userId, 'play_game', 1, gameId);
     newlyUnlockedAchievements = evaluateUserAchievements(userId);
   });
   saveTx.immediate();
@@ -3987,6 +4136,7 @@ function recordMiniGameAttempt(params: {
       streakBonusXp: 0,
       streakBonusPercent: 0,
       nextStreak,
+      dailyGameCapReached: capped.capReached,
       newlyUnlockedAchievements: [],
     };
   }
@@ -3996,6 +4146,7 @@ function recordMiniGameAttempt(params: {
     streakBonusXp: boosted.bonusXp,
     streakBonusPercent: boosted.bonusPercent,
     nextStreak,
+    dailyGameCapReached: capped.capReached,
     newlyUnlockedAchievements,
   };
 }
@@ -4688,6 +4839,7 @@ function collectUserAchievementMetrics(userId: string): AchievementMetrics | nul
   const row = db.prepare(`
     SELECT
       p.total_xp, p.level, p.daily_streak, p.bio, p.custom_status, p.favorite_track, p.avatar_url,
+      COALESCE(p.total_listen_seconds, 0) as total_listen_seconds,
       (SELECT COUNT(*) FROM game_attempts WHERE user_id = ?) as games_played,
       (SELECT COUNT(*) FROM game_attempts WHERE user_id = ? AND game_id = 'guess-track') as guess_played,
       (SELECT COUNT(*) FROM game_attempts WHERE user_id = ? AND game_id = 'guess-track' AND score > 0) as guess_wins,
@@ -4721,6 +4873,38 @@ function collectUserAchievementMetrics(userId: string): AchievementMetrics | nul
       (SELECT COUNT(*) FROM user_track_plays WHERE user_id = ? AND completions >= 1) as unique_tracks_listened,
       (SELECT COUNT(*) FROM user_secret_flags WHERE user_id = ? AND flag_key = 'midnight_msk') as visited_midnight_msk,
       (SELECT COUNT(*) FROM user_secret_flags WHERE user_id = ? AND flag_key = 'curious_rose') as clicked_secret_rose,
+      (SELECT COUNT(*) FROM user_secret_flags WHERE user_id = ? AND flag_key = 'witching_hour_listen') as listened_witching_hour_msk,
+      (SELECT COUNT(*) FROM user_secret_flags WHERE user_id = ? AND flag_key = 'full_album_ritual') as completed_full_album_no_skip,
+      (SELECT COUNT(*) FROM user_secret_flags WHERE user_id = ? AND flag_key = 'velvet_cipher') as found_velvet_cipher,
+      (SELECT COUNT(*) FROM reviews WHERE user_id = ? AND has_text = 1 AND status = 'approved') as approved_text_reviews_count,
+      (SELECT COUNT(*) FROM reviews WHERE user_id = ? AND has_text = 1 AND status = 'approved' AND total_score >= 90) as has_approved_90_review,
+      (
+        SELECT COUNT(*) FROM reviews
+        WHERE user_id = ?
+          AND has_text = 1
+          AND status = 'approved'
+          AND CAST(strftime('%H', datetime(created_at, '+3 hours')) AS INTEGER) BETWEEN 2 AND 4
+      ) as has_nocturnal_approved_review,
+      (
+        SELECT COALESCE(MAX(rx_cnt), 0) FROM (
+          SELECT COUNT(*) as rx_cnt
+          FROM reactions rx
+          JOIN reviews rv ON rv.id = rx.target_id
+          WHERE rx.target_type = 'review'
+            AND rv.user_id = ?
+            AND rv.status = 'approved'
+            AND rx.user_id != rv.user_id
+          GROUP BY rv.id
+        )
+      ) as max_review_reactions_from_others,
+      (
+        SELECT COUNT(*) FROM user_quest_progress
+        WHERE user_id = ? AND period_type = 'daily' AND quest_id != 'daily_all_bonus' AND claimed_at IS NOT NULL
+      ) as completed_daily_quests_count,
+      (
+        SELECT COUNT(*) FROM user_quest_progress
+        WHERE user_id = ? AND period_type = 'weekly' AND claimed_at IS NOT NULL
+      ) as completed_weekly_quests_count,
       MAX(
         (SELECT COUNT(DISTINCT target_id) FROM user_achievement_events WHERE user_id = ? AND event_type = 'lyrics_open'),
         CASE WHEN EXISTS(SELECT 1 FROM user_secret_flags WHERE user_id = ? AND flag_key = 'lyrics_opened' AND count > 0) THEN 1 ELSE 0 END
@@ -4736,7 +4920,9 @@ function collectUserAchievementMetrics(userId: string): AchievementMetrics | nul
     userId, userId, userId, userId, userId, userId,
     userId, userId, userId, userId, userId, userId,
     userId, userId, userId, userId, userId, userId,
-    userId, userId, userId, userId, userId
+    userId, userId, userId, userId, userId, userId,
+    userId, userId, userId, userId, userId, userId,
+    userId, userId
   ) as any;
 
   if (!row) return null;
@@ -4824,6 +5010,16 @@ function collectUserAchievementMetrics(userId: string): AchievementMetrics | nul
     distinctGamesWon: wonSet.size,
     bestGameWinStreak,
     existingRegularUnlockedCount: Number(existingRegularRow?.c || 0),
+    totalListenSeconds: Number(row.total_listen_seconds || 0),
+    approvedTextReviewsCount: Number(row.approved_text_reviews_count || 0),
+    maxReviewReactionsFromOthers: Number(row.max_review_reactions_from_others || 0),
+    completedDailyQuestsCount: Number(row.completed_daily_quests_count || 0),
+    completedWeeklyQuestsCount: Number(row.completed_weekly_quests_count || 0),
+    listenedWitchingHourMsk: Number(row.listened_witching_hour_msk || 0) > 0,
+    completedFullAlbumNoSkip: Number(row.completed_full_album_no_skip || 0) > 0,
+    hasApproved90Review: Number(row.has_approved_90_review || 0) > 0,
+    foundVelvetCipher: Number(row.found_velvet_cipher || 0) > 0,
+    hasNocturnalApprovedReview: Number(row.has_nocturnal_approved_review || 0) > 0,
   };
 }
 
@@ -5021,7 +5217,7 @@ app.post('/api/achievements/track-complete', requireAuth, async (req: AuthReques
 app.post('/api/achievements/easter-egg', requireAuth, async (req: AuthRequest, res: Response) => {
   const userId = req.user!.id;
   const key = String(req.body?.key || '').trim();
-  if (key !== 'curious_rose') {
+  if (key !== 'curious_rose' && key !== 'velvet_cipher') {
     res.status(400).json({ error: 'Unknown easter egg key.' });
     return;
   }
@@ -5030,14 +5226,249 @@ app.post('/api/achievements/easter-egg', requireAuth, async (req: AuthRequest, r
   db.transaction(() => {
     db.prepare(`
       INSERT INTO user_secret_flags (user_id, flag_key, count)
-      VALUES (?, 'curious_rose', 1)
+      VALUES (?, ?, 1)
       ON CONFLICT(user_id, flag_key) DO UPDATE SET count = count + 1
-    `).run(userId);
+    `).run(userId, key);
     newlyUnlocked = evaluateUserAchievements(userId);
   })();
 
   await flushCloudBackupAndRespond(res, {
     ok: true,
+    newly_unlocked_achievements: newlyUnlocked,
+  });
+});
+
+// Stage 4: Daily & Weekly Quests (MSK) + Real Listening Time Heartbeat (Anti-AFK)
+app.get('/api/quests', requireAuth, (req: AuthRequest, res: Response) => {
+  setNoStoreHeaders(res);
+  const state = getUserQuestsState(db, req.user!.id);
+  res.json(state);
+});
+
+app.post('/api/quests/claim', requireAuth, async (req: AuthRequest, res: Response) => {
+  const userId = req.user!.id;
+  const questId = String(req.body?.quest_id || '').trim();
+  const periodTypeRaw = String(req.body?.period_type || '').trim();
+  if (!questId || (periodTypeRaw !== 'daily' && periodTypeRaw !== 'weekly')) {
+    res.status(400).json({ error: 'Некорректные параметры задания.' });
+    return;
+  }
+  const periodType = periodTypeRaw as QuestPeriodType;
+
+  let claimResult: ReturnType<typeof claimQuestReward> = {
+    ok: false,
+    xp_awarded: 0,
+    error: 'Не удалось забрать награду.',
+  };
+  let newlyUnlocked: UnlockedAchievementInfo[] = [];
+
+  db.transaction(() => {
+    claimResult = claimQuestReward(
+      db,
+      userId,
+      questId,
+      periodType,
+      (amount, source, details, referenceKey) => {
+        awardXpWithRef({ userId, amount, source, details, referenceKey });
+      }
+    );
+    if (claimResult.ok) {
+      newlyUnlocked = evaluateUserAchievements(userId);
+    }
+  }).immediate();
+
+  if (!claimResult.ok) {
+    res.status(claimResult.status || 400).json({ error: claimResult.error || 'Невозможно получить награду.' });
+    return;
+  }
+
+  const quests = getUserQuestsState(db, userId);
+  await flushCloudBackupAndRespond(res, {
+    ok: true,
+    xp_awarded: claimResult.xp_awarded,
+    quests,
+    claimable_quests_count: quests.claimable_count,
+    newly_unlocked_achievements: newlyUnlocked,
+  });
+});
+
+app.post('/api/quests/archive-visit', requireAuth, async (req: AuthRequest, res: Response) => {
+  const userId = req.user!.id;
+  db.transaction(() => {
+    recordQuestProgress(db, userId, 'archive_visit', 1);
+  })();
+  const claimable = getClaimableQuestsCount(db, userId);
+  await flushCloudBackupAndRespond(res, {
+    ok: true,
+    claimable_quests_count: claimable,
+  });
+});
+
+app.post('/api/listening/heartbeat', requireAuth, async (req: AuthRequest, res: Response) => {
+  const userId = req.user!.id;
+  const rawSeconds = Math.floor(Number(req.body?.seconds || 0));
+  const consecutiveRepeats = Math.max(1, Math.floor(Number(req.body?.consecutive_repeats || 1)));
+  const trackId = String(req.body?.track_id || '').trim().slice(0, 120);
+  const albumId = req.body?.album_id ? String(req.body.album_id).trim().slice(0, 120) : '';
+  const albumCompleted = Boolean(req.body?.album_completed);
+
+  if (!trackId || !Number.isFinite(rawSeconds) || rawSeconds < 5) {
+    res.status(400).json({ error: 'Недостаточная длительность сессии прослушивания.' });
+    return;
+  }
+
+  const clampedInput = Math.min(75, Math.max(0, rawSeconds));
+  const todayMsk = getMoscowDateKey();
+  const mskHour = new Date(Date.now() + 3 * 60 * 60 * 1000).getUTCHours();
+
+  let acceptedSeconds = 0;
+  let totalListenSeconds = 0;
+  let dailyListenSeconds = 0;
+  let dailyListenXpAwarded = 0;
+  let xpAwarded = 0;
+  let repeatCapReached = consecutiveRepeats > 3;
+  let dailyCapReached = false;
+  let throttled = false;
+  let secretTriggered = false;
+  let newlyUnlocked: UnlockedAchievementInfo[] = [];
+
+  db.transaction(() => {
+    ensureProfileExistsForUser(userId, req.user!.nickname);
+    const prof = db.prepare(`
+      SELECT total_listen_seconds, daily_listen_seconds, daily_listen_date, daily_listen_xp_awarded,
+             last_listen_heartbeat_at,
+             CASE
+               WHEN last_listen_heartbeat_at IS NOT NULL
+               THEN (strftime('%s', 'now') - strftime('%s', last_listen_heartbeat_at))
+               ELSE NULL
+             END as elapsed_sec
+      FROM profiles
+      WHERE user_id = ?
+    `).get(userId) as any;
+
+    const elapsedSec =
+      prof?.elapsed_sec !== null && prof?.elapsed_sec !== undefined && Number.isFinite(Number(prof.elapsed_sec))
+        ? Number(prof.elapsed_sec)
+        : null;
+
+    const prevDailyDate = String(prof?.daily_listen_date || '');
+    const sameMskDay = prevDailyDate === todayMsk;
+    let curTotal = Math.max(0, Number(prof?.total_listen_seconds || 0));
+    let curDailySec = sameMskDay ? Math.max(0, Number(prof?.daily_listen_seconds || 0)) : 0;
+    let curDailyXp = sameMskDay ? Math.max(0, Number(prof?.daily_listen_xp_awarded || 0)) : 0;
+
+    if (elapsedSec !== null && elapsedSec < 5) {
+      throttled = true;
+      totalListenSeconds = curTotal;
+      dailyListenSeconds = curDailySec;
+      dailyListenXpAwarded = curDailyXp;
+      dailyCapReached = curDailyXp >= DAILY_LISTEN_XP_CAP;
+      return;
+    }
+
+    const maxAllowedByWallClock = elapsedSec !== null ? Math.min(75, Math.max(0, elapsedSec) + 12) : 65;
+    const verifiedSeconds = Math.min(clampedInput, maxAllowedByWallClock);
+    const xpEligibleSeconds = repeatCapReached ? 0 : Math.max(0, Math.floor(verifiedSeconds));
+
+    acceptedSeconds = xpEligibleSeconds;
+    curTotal += xpEligibleSeconds;
+    curDailySec += xpEligibleSeconds;
+
+    // Award +10 XP for each full 10-minute (600s) block of daily listening up to 60 min (60 XP/day MSK)
+    const maxBlocks = Math.floor(DAILY_LISTEN_MAX_SECONDS / 600);
+    const completedBlocks = Math.min(maxBlocks, Math.floor(curDailySec / 600));
+    for (let block = 1; block <= completedBlocks; block++) {
+      if (curDailyXp >= DAILY_LISTEN_XP_CAP) break;
+      const toGrant = Math.min(LISTEN_XP_PER_10_MIN, DAILY_LISTEN_XP_CAP - curDailyXp);
+      if (toGrant <= 0) break;
+      const grant = awardXpWithRef({
+        userId,
+        amount: toGrant,
+        source: 'listening_time',
+        details: `Прослушивание архива (${block * 10} мин)`,
+        referenceKey: `listen:${todayMsk}:block:${block}:${userId}`,
+      });
+      if (grant.awarded) {
+        xpAwarded += grant.amount;
+        curDailyXp += grant.amount;
+      }
+    }
+
+    db.prepare(`
+      UPDATE profiles
+      SET total_listen_seconds = ?,
+          daily_listen_seconds = ?,
+          daily_listen_date = ?,
+          daily_listen_xp_awarded = ?,
+          last_listen_heartbeat_at = datetime('now'),
+          updated_at = datetime('now')
+      WHERE user_id = ?
+    `).run(curTotal, curDailySec, todayMsk, curDailyXp, userId);
+
+    totalListenSeconds = curTotal;
+    dailyListenSeconds = curDailySec;
+    dailyListenXpAwarded = curDailyXp;
+    dailyCapReached = curDailyXp >= DAILY_LISTEN_XP_CAP;
+
+    if (xpEligibleSeconds > 0) {
+      recordQuestProgress(db, userId, 'listen_seconds', xpEligibleSeconds);
+    }
+
+    // Secret: listening during witching hour (03:00–03:59 MSK)
+    if (xpEligibleSeconds >= 10 && mskHour === 3) {
+      const ins = db.prepare(`
+        INSERT OR IGNORE INTO user_secret_flags (user_id, flag_key, count)
+        VALUES (?, 'witching_hour_listen', 1)
+      `).run(userId);
+      if (ins.changes > 0) secretTriggered = true;
+    }
+
+    // Secret: full album listened start-to-finish without skips (album must have >= 3 tracks)
+    if (albumCompleted && albumId) {
+      const trackCountRow = db
+        .prepare('SELECT COUNT(*) as c FROM tracks WHERE album_id = ?')
+        .get(albumId) as { c?: number } | undefined;
+      if (Number(trackCountRow?.c || 0) >= 3) {
+        const ins = db.prepare(`
+          INSERT OR IGNORE INTO user_secret_flags (user_id, flag_key, count)
+          VALUES (?, 'full_album_ritual', 1)
+        `).run(userId);
+        if (ins.changes > 0) secretTriggered = true;
+      }
+    }
+
+    newlyUnlocked = evaluateUserAchievements(userId);
+  }).immediate();
+
+  const claimable = getClaimableQuestsCount(db, userId);
+
+  // Throttled S3 backup so 60s heartbeats never overload Object Storage
+  if (isCloudStorageConfigured()) {
+    const shouldSyncNow =
+      xpAwarded > 0 ||
+      newlyUnlocked.length > 0 ||
+      secretTriggered ||
+      Date.now() - lastListeningCloudSyncAt >= LISTENING_CLOUD_SYNC_INTERVAL_MS;
+    if (shouldSyncNow) {
+      lastListeningCloudSyncAt = Date.now();
+      pushDatabaseBackupNow().catch((err) => {
+        console.warn('[Listening] Deferred cloud sync failed:', err?.message || err);
+      });
+    }
+  }
+
+  res.locals.cloudBackupDone = true;
+  res.json({
+    ok: true,
+    throttled,
+    accepted_seconds: acceptedSeconds,
+    total_listen_seconds: totalListenSeconds,
+    daily_listen_seconds: dailyListenSeconds,
+    daily_listen_xp_awarded: dailyListenXpAwarded,
+    xp_awarded: xpAwarded,
+    repeat_cap_reached: repeatCapReached,
+    daily_cap_reached: dailyCapReached,
+    claimable_quests_count: claimable,
     newly_unlocked_achievements: newlyUnlocked,
   });
 });
@@ -5783,16 +6214,19 @@ app.post('/api/community/posts', requireAuth, async (req: AuthRequest, res: Resp
 
     if (status === 'approved') {
       if (canEarnDiscussionXp(req.user!.id, cleanContent)) {
-        const grant = awardXpWithRef({
-          userId: req.user!.id,
-          amount: 10,
-          source: 'community_post',
-          details: `Тема: «${cleanTitle.slice(0, 40)}»`,
-          referenceKey: `award:post:${id}`,
-        });
-        if (grant.awarded) {
-          awardedXp = grant.amount;
-          db.prepare('UPDATE posts SET xp_awarded = 1, xp_awarded_amount = ? WHERE id = ?').run(grant.amount, id);
+        const socialCap = clampDailySocialXp(req.user!.id, 5);
+        if (socialCap.amount > 0) {
+          const grant = awardXpWithRef({
+            userId: req.user!.id,
+            amount: socialCap.amount,
+            source: 'community_post',
+            details: `Тема: «${cleanTitle.slice(0, 40)}»`,
+            referenceKey: `award:post:${id}`,
+          });
+          if (grant.awarded) {
+            awardedXp = grant.amount;
+            db.prepare('UPDATE posts SET xp_awarded = 1, xp_awarded_amount = ? WHERE id = ?').run(grant.amount, id);
+          }
         }
       }
 
@@ -5889,15 +6323,18 @@ app.post('/api/admin/community/posts/:id/moderate', requireAdminOrMod, async (re
 
     if (status === 'approved') {
       if (!existing.xp_awarded && canEarnDiscussionXp(existing.user_id, existing.content)) {
-        const grant = awardXpWithRef({
-          userId: existing.user_id,
-          amount: 10,
-          source: 'community_post',
-          details: `Тема: «${String(existing.title || '').slice(0, 40)}»`,
-          referenceKey: `award:post:${existing.id}`,
-        });
-        if (grant.awarded) {
-          db.prepare('UPDATE posts SET xp_awarded = 1, xp_awarded_amount = ? WHERE id = ?').run(grant.amount, existing.id);
+        const socialCap = clampDailySocialXp(existing.user_id, 5);
+        if (socialCap.amount > 0) {
+          const grant = awardXpWithRef({
+            userId: existing.user_id,
+            amount: socialCap.amount,
+            source: 'community_post',
+            details: `Тема: «${String(existing.title || '').slice(0, 40)}»`,
+            referenceKey: `award:post:${existing.id}`,
+          });
+          if (grant.awarded) {
+            db.prepare('UPDATE posts SET xp_awarded = 1, xp_awarded_amount = ? WHERE id = ?').run(grant.amount, existing.id);
+          }
         }
       }
       if (existing.status !== 'approved') {
@@ -5984,17 +6421,20 @@ app.post('/api/community/posts/:id/comments', requireAuth, async (req: AuthReque
     let xpAwardedFlag = 0;
     let xpAwardedAmount = 0;
     if (targetPost.status === 'approved' && canEarnDiscussionXp(req.user!.id, cleanContent)) {
-      const grant = awardXpWithRef({
-        userId: req.user!.id,
-        amount: 5,
-        source: 'comment',
-        details: 'Комментарий в обсуждении',
-        referenceKey: `award:comment:${id}`,
-      });
-      if (grant.awarded) {
-        xpAwardedFlag = 1;
-        xpAwardedAmount = grant.amount;
-        xpEarned = grant.amount;
+      const socialCap = clampDailySocialXp(req.user!.id, 4);
+      if (socialCap.amount > 0) {
+        const grant = awardXpWithRef({
+          userId: req.user!.id,
+          amount: socialCap.amount,
+          source: 'comment',
+          details: 'Комментарий в обсуждении',
+          referenceKey: `award:comment:${id}`,
+        });
+        if (grant.awarded) {
+          xpAwardedFlag = 1;
+          xpAwardedAmount = grant.amount;
+          xpEarned = grant.amount;
+        }
       }
     }
 
@@ -6472,17 +6912,20 @@ app.post('/api/creations/:id/comments', requireAuth, async (req: AuthRequest, re
     let xpAwardedFlag = 0;
     let xpAwardedAmount = 0;
     if (creation.status === 'approved' && canEarnDiscussionXp(req.user!.id, cleanContent)) {
-      const grant = awardXpWithRef({
-        userId: req.user!.id,
-        amount: 5,
-        source: 'comment',
-        details: 'Комментарий в творчестве',
-        referenceKey: `award:comment:${id}`,
-      });
-      if (grant.awarded) {
-        xpAwardedFlag = 1;
-        xpAwardedAmount = grant.amount;
-        xpEarned = grant.amount;
+      const socialCap = clampDailySocialXp(req.user!.id, 4);
+      if (socialCap.amount > 0) {
+        const grant = awardXpWithRef({
+          userId: req.user!.id,
+          amount: socialCap.amount,
+          source: 'comment',
+          details: 'Комментарий в творчестве',
+          referenceKey: `award:comment:${id}`,
+        });
+        if (grant.awarded) {
+          xpAwardedFlag = 1;
+          xpAwardedAmount = grant.amount;
+          xpEarned = grant.amount;
+        }
       }
     }
 
@@ -6877,21 +7320,32 @@ app.get('/api/profiles/:nickname', (req: Request, res: Response) => {
   const rawLookup = String(req.params.nickname || '').trim();
   const cleanLookup = normalizeUsername(rawLookup);
 
-  const profile = db.prepare(`
-    SELECT u.id, u.nickname, u.email, u.email_verified, u.role_id, u.is_banned, u.created_at as registered_at,
-           p.display_name, p.avatar_url, p.bio, p.level, p.xp, p.total_xp, p.daily_streak, p.is_private,
-           p.custom_status, p.favorite_track, p.equipped_frame, p.equipped_banner, p.equipped_name_style, p.equipped_badge,
-           p.equipped_title, p.equipped_theme, p.equipped_effect, p.featured_achievements_json, p.username_changed_at,
-           p.privacy_settings, p.notify_follows, p.notify_news
-    FROM users u
-    JOIN profiles p ON p.user_id = u.id
-    WHERE u.nickname = ? COLLATE NOCASE OR u.nickname = ? COLLATE NOCASE
-    LIMIT 1
-  `).get(rawLookup, cleanLookup) as any;
+  const queryProfile = () =>
+    db.prepare(`
+      SELECT u.id, u.nickname, u.email, u.email_verified, u.role_id, u.is_banned, u.created_at as registered_at,
+             p.user_id as profile_user_id,
+             p.display_name, p.avatar_url, p.bio, p.level, p.xp, p.total_xp, p.daily_streak, p.is_private,
+             p.custom_status, p.favorite_track, p.equipped_frame, p.equipped_banner, p.equipped_name_style, p.equipped_badge,
+             p.equipped_title, p.equipped_theme, p.equipped_effect, p.featured_achievements_json, p.username_changed_at,
+             p.privacy_settings, p.notify_follows, p.notify_news,
+             COALESCE(p.total_listen_seconds, 0) as total_listen_seconds,
+             COALESCE(p.daily_listen_seconds, 0) as daily_listen_seconds,
+             p.daily_listen_date,
+             COALESCE(p.daily_listen_xp_awarded, 0) as daily_listen_xp_awarded
+      FROM users u
+      LEFT JOIN profiles p ON p.user_id = u.id
+      WHERE u.nickname = ? COLLATE NOCASE OR u.nickname = ? COLLATE NOCASE
+      LIMIT 1
+    `).get(rawLookup, cleanLookup) as any;
 
+  let profile = queryProfile();
   if (!profile) {
     res.status(404).json({ error: 'Профиль не найден.' });
     return;
+  }
+  if (!profile.profile_user_id) {
+    ensureProfileExistsForUser(profile.id, profile.nickname);
+    profile = queryProfile();
   }
 
   const isOwnProfile = Boolean(currentUser && currentUser.id === profile.id);
@@ -6965,10 +7419,10 @@ app.get('/api/profiles/:nickname', (req: Request, res: Response) => {
 
   const achMetrics = collectUserAchievementMetrics(profile.id);
 
-  // Full achievements catalog (with difficulty tier, XP reward, server-computed progress, and masked secret hints)
+  // Full achievements catalog (with archived filtering, server-computed progress, and strict server-side secret masking)
   const allAchievementsCatalog = db.prepare(`
     SELECT id, slug, title_ru, title_en, desc_ru, desc_en, condition_ru, condition_en,
-           category, rarity, difficulty_tier, is_secret, xp_reward, icon
+           category, rarity, difficulty_tier, is_secret, COALESCE(is_archived, 0) as is_archived, xp_reward, icon
     FROM achievements
     ORDER BY
       CASE difficulty_tier WHEN 'easy' THEN 1 WHEN 'medium' THEN 2 WHEN 'hard' THEN 3 ELSE 4 END,
@@ -6977,11 +7431,26 @@ app.get('/api/profiles/:nickname', (req: Request, res: Response) => {
   `).all() as any[];
 
   const allAchievements = allAchievementsCatalog
-    .filter((a) => isOwnProfile || !isSecretAchievementRow(a))
+    .filter((a) => {
+      const isUnlocked = unlockedMap.has(a.slug);
+      // Keep archived achievements ONLY if this user already unlocked them
+      if (Number(a.is_archived || 0) === 1 && !isUnlocked) return false;
+      return isOwnProfile || !isSecretAchievementRow(a);
+    })
     .map((a) => {
       const isSecret = isSecretAchievementRow(a);
       const isUnlocked = unlockedMap.has(a.slug);
       const isSecretLocked = isSecret && !isUnlocked;
+
+      if (isSecretLocked) {
+        return {
+          ...maskSecretAchievementForApi(a),
+          is_archived: false,
+          is_unlocked: false,
+          unlocked_at: null,
+        };
+      }
+
       const progress = achMetrics
         ? getAchievementProgress(a.slug, achMetrics, isUnlocked)
         : { current: isUnlocked ? 1 : 0, target: 1 };
@@ -6993,13 +7462,11 @@ app.get('/api/profiles/:nickname', (req: Request, res: Response) => {
       return {
         ...a,
         is_secret: isSecret,
+        isSecret,
+        is_archived: Boolean(a.is_archived),
         difficulty_tier: normalizedTier,
         xp_reward: Number(a.xp_reward || 0),
-        desc_ru: isSecretLocked ? '???' : a.desc_ru,
-        desc_en: isSecretLocked ? '???' : a.desc_en,
-        condition_ru: isSecretLocked ? '???' : a.condition_ru,
-        condition_en: isSecretLocked ? '???' : a.condition_en,
-        progress: isSecretLocked ? { current: 0, target: 1 } : progress,
+        progress,
         is_unlocked: isUnlocked,
         unlocked_at: unlockedMap.get(a.slug) || null,
       };
@@ -7073,13 +7540,20 @@ app.get('/api/profiles/:nickname', (req: Request, res: Response) => {
     privacy_settings: _rawPrivacy,
     notify_follows: _rawNotifyFollows,
     notify_news: _rawNotifyNews,
+    profile_user_id: _rawProfileUserId,
+    daily_listen_date,
     ...publicProfile
   } = profile;
 
   const usernameCooldown = isOwnProfile ? canChangeUsername(username_changed_at) : null;
   const resolvedTotalXp = Number(publicProfile.total_xp ?? publicProfile.xp ?? 0);
   const { level: computedProfileLevel } = calculateLevelFromXp(resolvedTotalXp);
+  const preservedProfileLevel = Math.max(Number(publicProfile.level || 1), computedProfileLevel);
   const streakDays = Number(publicProfile.daily_streak || 0);
+  const todayMskKey = getMoscowDateKey();
+  const isTodayListen = String(daily_listen_date || '') === todayMskKey;
+  const resolvedDailyListenSeconds = isTodayListen ? Math.max(0, Number(publicProfile.daily_listen_seconds || 0)) : 0;
+  const resolvedDailyListenXp = isTodayListen ? Math.max(0, Number(publicProfile.daily_listen_xp_awarded || 0)) : 0;
 
   const safeCounts = {
     followers_count: Number(counts?.followers_count || 0),
@@ -7127,6 +7601,9 @@ app.get('/api/profiles/:nickname', (req: Request, res: Response) => {
   res.json({
     profile: {
       ...publicProfile,
+      total_listen_seconds: Math.max(0, Number(publicProfile.total_listen_seconds || 0)),
+      daily_listen_seconds: resolvedDailyListenSeconds,
+      daily_listen_xp_awarded: resolvedDailyListenXp,
       favorite_track: resolvedFavoriteTrack,
       daily_streak: hiddenSections.streak ? null : streakDays,
       streak_bonus_percent: hiddenSections.streak ? null : getStreakBonusPercent(streakDays),
@@ -7134,7 +7611,7 @@ app.get('/api/profiles/:nickname', (req: Request, res: Response) => {
         ? publicProfile.display_name
         : publicProfile.nickname,
       total_xp: resolvedTotalXp,
-      level: computedProfileLevel,
+      level: preservedProfileLevel,
       hidden_sections: hiddenSections,
       ...(isOwnProfile
         ? {
@@ -7146,6 +7623,7 @@ app.get('/api/profiles/:nickname', (req: Request, res: Response) => {
             username_change_allowed: usernameCooldown?.allowed ?? true,
             username_next_allowed_at: usernameCooldown?.nextAllowedAt ?? null,
             username_cooldown_days: usernameCooldown?.remainingDays ?? 0,
+            claimable_quests_count: getClaimableQuestsCount(db, profile.id),
           }
         : {}),
       ...safeCounts,
@@ -10152,9 +10630,10 @@ app.post('/api/reactions/toggle', requireAuth, async (req: AuthRequest, res: Res
     return;
   }
 
-  // Verify target exists
+  // Verify target exists & resolve author for social XP / quests
   let reviewRow: { id: string; user_id: string; status: string } | undefined;
   let creationRow: { id: string; user_id: string; status: string } | undefined;
+  let targetAuthorId: string | null = null;
 
   if (targetType === 'review') {
     reviewRow = db.prepare('SELECT id, user_id, status FROM reviews WHERE id = ?').get(targetId) as any;
@@ -10162,24 +10641,28 @@ app.post('/api/reactions/toggle', requireAuth, async (req: AuthRequest, res: Res
       res.status(404).json({ error: 'Рецензия не найдена.' });
       return;
     }
+    targetAuthorId = reviewRow.user_id;
   } else if (targetType === 'post') {
-    const exists = db.prepare('SELECT id FROM posts WHERE id = ?').get(targetId);
-    if (!exists) {
+    const postRow = db.prepare('SELECT id, user_id FROM posts WHERE id = ?').get(targetId) as { id: string; user_id: string } | undefined;
+    if (!postRow) {
       res.status(404).json({ error: 'Тема не найдена.' });
       return;
     }
+    targetAuthorId = postRow.user_id;
   } else if (targetType === 'comment' || targetType === 'release_comment') {
-    const exists = db.prepare('SELECT id FROM comments WHERE id = ?').get(targetId);
-    if (!exists) {
+    const cmRow = db.prepare('SELECT id, user_id FROM comments WHERE id = ?').get(targetId) as { id: string; user_id: string } | undefined;
+    if (!cmRow) {
       res.status(404).json({ error: 'Комментарий не найден.' });
       return;
     }
+    targetAuthorId = cmRow.user_id;
   } else if (targetType === 'creation') {
     creationRow = db.prepare('SELECT id, user_id, status FROM creations WHERE id = ?').get(targetId) as any;
     if (!creationRow) {
       res.status(404).json({ error: 'Работа не найдена.' });
       return;
     }
+    targetAuthorId = creationRow.user_id;
   } else if (targetType === 'news') {
     const exists = db.prepare('SELECT id FROM site_news WHERE id = ?').get(targetId);
     if (!exists) {
@@ -10192,6 +10675,7 @@ app.post('/api/reactions/toggle', requireAuth, async (req: AuthRequest, res: Res
   const legacyType = emoji === '💀' ? 'skull' : 'rose';
   let active = false;
   let supportXpGranted = 0;
+  let giverXpAwarded = 0;
 
   db.transaction(() => {
     const existing = db.prepare(`
@@ -10246,10 +10730,32 @@ app.post('/api/reactions/toggle', requireAuth, async (req: AuthRequest, res: Res
         }
       }
     }
+
+    // Stage 4: Non-self reaction XP (+3 XP clamped by DAILY_SOCIAL_XP_CAP = 25/day MSK, once per user+target) & Quest tracking
+    if (active && targetAuthorId && targetAuthorId !== userId) {
+      const socialCap = clampDailySocialXp(userId, 3);
+      if (socialCap.amount > 0) {
+        const rxGrant = awardXpWithRef({
+          userId,
+          amount: socialCap.amount,
+          source: 'reaction_given',
+          details: 'Реакция на материал сообщества',
+          referenceKey: `rx_give:${userId}:${targetType}:${targetId}`,
+        });
+        if (rxGrant.awarded) {
+          giverXpAwarded = rxGrant.amount;
+        }
+      }
+      recordQuestProgress(db, userId, 'give_reaction', 1);
+      recordQuestProgress(db, targetAuthorId, 'receive_reaction', 1);
+    }
   })();
 
   if (active && creationRow && creationRow.user_id !== userId && creationRow.status === 'approved') {
     evaluateUserAchievements(creationRow.user_id);
+  }
+  if (active && reviewRow && reviewRow.user_id !== userId && reviewRow.status === 'approved') {
+    evaluateUserAchievements(reviewRow.user_id);
   }
 
   const batch = getReactionsBatchMap([{ target_type: targetType, target_id: targetId }], userId);
@@ -10261,6 +10767,7 @@ app.post('/api/reactions/toggle', requireAuth, async (req: AuthRequest, res: Res
     emoji,
     summary,
     support_xp_granted: supportXpGranted,
+    giver_xp_awarded: giverXpAwarded,
   });
 });
 
@@ -10657,6 +11164,7 @@ app.post('/api/reviews', requireAuth, async (req: AuthRequest, res: Response) =>
   let reviewId = existing?.id || 'rev_' + crypto.randomUUID().slice(0, 10);
   let xpAwarded = 0;
   let dailyLimitReached = false;
+  let newlyUnlocked: UnlockedAchievementInfo[] = [];
 
   db.transaction(() => {
     if (existing) {
@@ -10707,6 +11215,7 @@ app.post('/api/reviews', requireAuth, async (req: AuthRequest, res: Response) =>
         textCheck.isTextReview ? 1 : 0,
         nextStatus
       );
+      recordQuestProgress(db, userId, 'rate_release', 1);
     }
 
     // Quick rating XP (+5 XP, once forever per (user, target), max 5 rewarded quick ratings per MSK day)
@@ -10748,6 +11257,8 @@ app.post('/api/reviews', requireAuth, async (req: AuthRequest, res: Response) =>
         }
       }
     }
+
+    newlyUnlocked = evaluateUserAchievements(userId);
   })();
 
   const saved = db.prepare('SELECT * FROM reviews WHERE id = ?').get(reviewId) as any;
@@ -10762,6 +11273,7 @@ app.post('/api/reviews', requireAuth, async (req: AuthRequest, res: Response) =>
     status: nextStatus,
     xp_awarded: xpAwarded,
     daily_limit_reached: dailyLimitReached,
+    newly_unlocked_achievements: newlyUnlocked,
   });
 });
 
@@ -10918,6 +11430,11 @@ app.post('/api/admin/moderation/reviews/:id/approve', requireAdminOrMod, async (
       review.user_id,
       `Одобрена рецензия на «${targetTitle}» (${review.total_score}/90)`
     );
+
+    if (review.status !== 'approved') {
+      recordQuestProgress(db, review.user_id, 'approved_text_review', 1);
+    }
+    evaluateUserAchievements(review.user_id);
   })();
 
   createNotificationRecord({

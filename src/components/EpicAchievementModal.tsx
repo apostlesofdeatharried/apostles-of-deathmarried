@@ -27,7 +27,14 @@ export function isEpicOrSecretAchievement(item: UnlockedAchievementToastItem | n
   if (Boolean(item.is_secret)) return true;
   const tier = String(item.difficulty_tier || '').toLowerCase();
   const rarity = String(item.rarity || '').toLowerCase();
-  return tier === 'secret' || tier === 'hard' || rarity === 'legendary' || rarity === 'mythic';
+  return (
+    tier === 'secret' ||
+    tier === 'hard' ||
+    rarity === 'rare' ||
+    rarity === 'epic' ||
+    rarity === 'legendary' ||
+    rarity === 'mythic'
+  );
 }
 
 export const EpicAchievementModal: React.FC<EpicAchievementModalProps> = ({

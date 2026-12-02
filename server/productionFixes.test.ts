@@ -692,7 +692,7 @@ describe('Production fixes: profile email verification, notifications, fast reve
     );
   });
 
-  it('8. Rebalanced 52 achievements: anti-farm event deduplication, playback completion, in-app notifications, and 3-tier honest progress', async () => {
+  it('8. Stage 4 achievements: anti-farm event deduplication, playback completion, in-app notifications, archived exclusion, and strict secret masking', async () => {
     const badRes = await fetch(`${baseUrl}/api/achievements/track-event`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${userBToken}` },
@@ -727,12 +727,13 @@ describe('Production fixes: profile email verification, notifications, fast reve
     assert.equal(lyricsRes1.status, 200);
     const lyricsJson1 = (await lyricsRes1.json()) as any;
     assert.equal(lyricsJson1.counted, true);
-    assert.ok(
+    assert.equal(
       lyricsJson1.newly_unlocked_achievements.some((a: any) => a.slug === 'lyrics_reader'),
-      'First valid lyrics_open event must unlock lyrics_reader'
+      false,
+      'Archived trivial lyrics_reader must not be newly unlocked in Stage 4'
     );
 
-    // Repeating same track must NOT increment unique lyrics count or re-unlock
+    // Repeating same track must NOT increment unique lyrics count
     const lyricsRes2 = await fetch(`${baseUrl}/api/achievements/track-event`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${userBToken}` },
@@ -741,11 +742,6 @@ describe('Production fixes: profile email verification, notifications, fast reve
     assert.equal(lyricsRes2.status, 200);
     const lyricsJson2 = (await lyricsRes2.json()) as any;
     assert.equal(lyricsJson2.counted, false, 'Re-opening the exact same track lyrics must be deduplicated');
-    assert.equal(
-      lyricsJson2.newly_unlocked_achievements.some((a: any) => a.slug === 'lyrics_reader'),
-      false,
-      'Replaying lyrics_open must not re-unlock lyrics_reader or duplicate XP'
-    );
 
     // Opening a 2nd distinct track increments unique lyrics progress cleanly
     const lyricsRes3 = await fetch(`${baseUrl}/api/achievements/track-event`, {
@@ -757,18 +753,6 @@ describe('Production fixes: profile email verification, notifications, fast reve
     const lyricsJson3 = (await lyricsRes3.json()) as any;
     assert.equal(lyricsJson3.counted, true);
 
-    const shareRes = await fetch(`${baseUrl}/api/achievements/track-event`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${userBToken}` },
-      body: JSON.stringify({ event: 'share_card', target_id: `lyrics:${lyricTracks[0].id}` }),
-    });
-    assert.equal(shareRes.status, 200);
-    const shareJson = (await shareRes.json()) as any;
-    assert.ok(
-      shareJson.newly_unlocked_achievements.some((a: any) => a.slug === 'share_card_first'),
-      'First share_card event must unlock share_card_first'
-    );
-
     const completeRes = await fetch(`${baseUrl}/api/achievements/track-complete`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${userBToken}` },
@@ -776,10 +760,7 @@ describe('Production fixes: profile email verification, notifications, fast reve
     });
     assert.equal(completeRes.status, 200);
     const completeJson = (await completeRes.json()) as any;
-    assert.ok(
-      completeJson.newly_unlocked_achievements.some((a: any) => a.slug === 'first_listen'),
-      'Completing track playback must unlock first_listen'
-    );
+    assert.equal(completeJson.counted, true);
 
     const profRes = await fetch(`${baseUrl}/api/profiles/bob`, {
       headers: { Authorization: `Bearer ${userBToken}` },
@@ -787,14 +768,15 @@ describe('Production fixes: profile email verification, notifications, fast reve
     assert.equal(profRes.status, 200);
     const profBody = (await profRes.json()) as any;
     const allAchs: any[] = profBody.profile.allAchievements;
-    assert.equal(allAchs.length, 52, 'Profile must expose all 52 achievements');
+    assert.equal(allAchs.length, 60, 'Profile must expose all 60 active (non-archived) achievements for a new user');
     assert.ok(allAchs.some((a) => a.difficulty_tier === 'medium'), 'Profile must include medium tier');
     assert.ok(allAchs.some((a) => a.difficulty_tier === 'hard'), 'Profile must include hard tier');
 
-    const lyricsAch = allAchs.find((a) => a.slug === 'lyrics_reader');
-    assert.equal(lyricsAch.is_unlocked, true);
-    assert.equal(lyricsAch.difficulty_tier, 'easy');
-    assert.equal(lyricsAch.xp_reward, 15);
+    // Bob bought an item in Test 5, so non-archived 'collector' must be unlocked
+    const collectorAch = allAchs.find((a) => a.slug === 'collector');
+    assert.ok(collectorAch, 'collector achievement must exist');
+    assert.equal(collectorAch.is_unlocked, true);
+    assert.equal(collectorAch.difficulty_tier, 'easy');
 
     const completionistAch = allAchs.find((a) => a.slug === 'archive_completionist');
     assert.equal(completionistAch.is_unlocked, false);
@@ -807,14 +789,16 @@ describe('Production fixes: profile email verification, notifications, fast reve
     assert.equal(ritualAch.progress.current, 1);
     assert.equal(ritualAch.progress.target, 10);
 
-    // Secret locked achievement must still mask condition/description
-    const secretVisit = allAchs.find((a) => a.slug === 'secret_midnight_visitor');
-    if (!secretVisit.is_unlocked) {
-      assert.equal(secretVisit.is_secret, true);
-      assert.equal(secretVisit.condition_ru, '???');
-    }
+    // Locked secret achievements must be strictly masked (never leak title/desc/icon/xp/progress)
+    const lockedSecret = allAchs.find((a) => a.is_secret && !a.is_unlocked);
+    assert.ok(lockedSecret, 'Expected at least one locked secret achievement');
+    assert.equal(lockedSecret.title_ru, '???');
+    assert.equal(lockedSecret.desc_ru, 'Секретное условие скрыто во тьме архива');
+    assert.equal(lockedSecret.icon, 'lock');
+    assert.equal(lockedSecret.xp_reward, 0);
+    assert.equal(lockedSecret.progress, null);
 
-    // Verify persistent in-app bell notification was created for unlocked achievements
+    // Verify persistent in-app bell notification was created for unlocked achievements (collector)
     const notifsRes = await fetch(`${baseUrl}/api/notifications`, {
       headers: { Authorization: `Bearer ${userBToken}` },
     });
@@ -859,10 +843,10 @@ describe('Production fixes: profile email verification, notifications, fast reve
     });
     assert.equal(rejectPinRes.status, 400, 'PUT /api/profiles/me must reject pinning secret achievements');
 
-    // Simulate legacy DB row that previously pinned a secret achievement into featured_achievements_json
+    // Simulate legacy DB row that previously pinned a secret achievement alongside public 'collector'
     dbMod.db
       .prepare('UPDATE profiles SET featured_achievements_json = ? WHERE user_id = ?')
-      .run(JSON.stringify(['secret_first_code', 'lyrics_reader']), 'usr_b_test');
+      .run(JSON.stringify(['secret_first_code', 'collector']), 'usr_b_test');
 
     // Non-owner authenticated viewer (alice) requesting bob's profile must get ZERO secret achievements
     const otherUserRes = await fetch(`${baseUrl}/api/profiles/bob`, {
@@ -889,7 +873,7 @@ describe('Production fixes: profile email verification, notifications, fast reve
       'Non-owner featured_achievements slugs must not include secret achievements'
     );
     assert.ok(
-      (otherBody.profile.featuredAchievements || []).some((a: any) => a.slug === 'lyrics_reader'),
+      (otherBody.profile.featuredAchievements || []).some((a: any) => a.slug === 'collector'),
       'Public pinned achievements must remain visible on non-owner showcase'
     );
 

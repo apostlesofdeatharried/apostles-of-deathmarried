@@ -16,6 +16,8 @@ import {
   verifySignedEmailVerificationToken,
   normalizePromoCode,
   ACHIEVEMENT_CATALOG,
+  ARCHIVED_ACHIEVEMENT_SLUGS,
+  maskSecretAchievementForApi,
   evaluateAchievementSlugs,
   getAchievementProgress,
 } from './accountSecurity';
@@ -163,9 +165,9 @@ test('stateless HMAC email verification tokens validate email, code, purpose, us
   assert.equal(normalizePromoCode('DeathMarried'), 'deathmarried');
 });
 
-test('ACHIEVEMENT_CATALOG preserves all 35 legacy slugs and enforces 3-tier balance (52 total)', () => {
-  assert.ok(ACHIEVEMENT_CATALOG.length >= 45, `Expected >= 45 achievements, got ${ACHIEVEMENT_CATALOG.length}`);
-  assert.equal(ACHIEVEMENT_CATALOG.length, 52);
+test('ACHIEVEMENT_CATALOG preserves all legacy slugs, archives trivial ones, and includes Stage 4 hard & secret milestones (68 total)', () => {
+  assert.equal(ACHIEVEMENT_CATALOG.length, 68);
+  assert.equal(ARCHIVED_ACHIEVEMENT_SLUGS.size, 8);
 
   const ids = new Set<string>();
   const slugs = new Set<string>();
@@ -186,15 +188,15 @@ test('ACHIEVEMENT_CATALOG preserves all 35 legacy slugs and enforces 3-tier bala
     } else if (a.difficulty_tier === 'medium') {
       assert.ok(a.xp_reward >= 50 && a.xp_reward <= 150, `Medium ${a.slug} XP out of 50-150: ${a.xp_reward}`);
     } else if (a.difficulty_tier === 'hard') {
-      assert.ok(a.xp_reward >= 250 && a.xp_reward <= 800, `Hard ${a.slug} XP out of 250-800: ${a.xp_reward}`);
+      assert.ok(a.xp_reward >= 150 && a.xp_reward <= 800, `Hard ${a.slug} XP out of 150-800: ${a.xp_reward}`);
     }
   }
 
   assert.equal(byTier.easy, 16);
   assert.equal(byTier.medium, 19);
-  assert.equal(byTier.hard, 17);
+  assert.equal(byTier.hard, 33);
 
-  // Every single one of the 35 legacy slugs must remain present
+  // Every single one of the 35 legacy slugs must remain present (for historical user unlocks)
   const legacySlugs = [
     'archive_initiate', 'shadow_identity', 'first_blood', 'first_note', 'quiz_seeker',
     'devoted_acolyte', 'collector', 'first_chronicle', 'easy_first_reply', 'midnight_critic',
@@ -207,9 +209,38 @@ test('ACHIEVEMENT_CATALOG preserves all 35 legacy slugs and enforces 3-tier bala
   for (const leg of legacySlugs) {
     assert.ok(slugs.has(leg), `Missing legacy achievement slug: ${leg}`);
   }
+
+  // Stage 4 long-term hard & secret slugs must all be present
+  const stage4Slugs = [
+    'listen_5h', 'listen_25h', 'listen_100h', 'streak_14', 'streak_60',
+    'critic_10_reviews', 'critic_25_reviews', 'viral_review_15', 'win_streak_15',
+    'quests_daily_30', 'quests_weekly_10',
+    'secret_witching_hour', 'secret_full_album_ritual', 'secret_absolute_ninety',
+    'secret_velvet_cipher', 'secret_nocturnal_critic',
+  ];
+  for (const s4 of stage4Slugs) {
+    assert.ok(slugs.has(s4), `Missing Stage 4 achievement slug: ${s4}`);
+  }
+
+  // Strict secret masking never leaks title, description, icon, XP reward, or progress
+  const masked = maskSecretAchievementForApi({
+    id: 'ach_secret_velvet_cipher',
+    slug: 'secret_velvet_cipher',
+    category: 'secret',
+    rarity: 'legendary',
+    difficulty_tier: 'hard',
+  });
+  assert.equal(masked.title_ru, '???');
+  assert.equal(masked.title_en, '???');
+  assert.equal(masked.desc_ru, 'Секретное условие скрыто во тьме архива');
+  assert.equal(masked.icon, 'lock');
+  assert.equal(masked.xp_reward, 0);
+  assert.equal(masked.progress, null);
+  assert.equal(masked.is_secret, true);
+  assert.equal(masked.isSecret, true);
 });
 
-test('evaluateAchievementSlugs unlocks server-authoritative achievements accurately', () => {
+test('evaluateAchievementSlugs excludes archived trivial badges from new unlocks and awards Stage 4 milestones accurately', () => {
   const fresh = evaluateAchievementSlugs({
     isRegistered: true,
     gamesPlayed: 0,
@@ -228,7 +259,7 @@ test('evaluateAchievementSlugs unlocks server-authoritative achievements accurat
     followersCount: 0,
     followingCount: 0,
   });
-  assert.deepEqual(fresh, ['archive_initiate']);
+  assert.deepEqual(fresh, []);
 
   const veteran = evaluateAchievementSlugs({
     isRegistered: true,
@@ -242,14 +273,14 @@ test('evaluateAchievementSlugs unlocks server-authoritative achievements accurat
     quizPlayed: 10,
     quizWins: 5,
     quizPerfectRuns: 5,
-    dailyStreak: 30,
+    dailyStreak: 60,
     totalXp: 3600,
     level: 10,
     purchasesCount: 15,
     equippedItemsCount: 4,
     postsCount: 5,
     approvedPostsCount: 5,
-    commentsCount: 12,
+    commentsCount: 20,
     creationsCount: 2,
     approvedCreationsCount: 2,
     creationRosesTotal: 12,
@@ -266,23 +297,37 @@ test('evaluateAchievementSlugs unlocks server-authoritative achievements accurat
     totalGameWins: 36,
     distinctGamesPlayed: 5,
     distinctGamesWon: 5,
-    bestGameWinStreak: 11,
+    bestGameWinStreak: 15,
+    totalListenSeconds: 100 * 3600,
+    approvedTextReviewsCount: 25,
+    maxReviewReactionsFromOthers: 15,
+    completedDailyQuestsCount: 30,
+    completedWeeklyQuestsCount: 10,
+    listenedWitchingHourMsk: true,
+    completedFullAlbumNoSkip: true,
+    hasApproved90Review: true,
+    foundVelvetCipher: true,
+    hasNocturnalApprovedReview: true,
   });
-  assert.ok(veteran.includes('first_listen'));
-  assert.ok(veteran.includes('lyrics_reader'));
-  assert.ok(veteran.includes('archive_completionist'));
-  assert.ok(veteran.includes('discography_listener'));
-  assert.ok(veteran.includes('secret_on_repeat'));
-  assert.ok(veteran.includes('grand_champion'));
-  assert.ok(veteran.includes('share_card_first'));
-  assert.ok(veteran.includes('all_games_explorer'));
-  assert.ok(veteran.includes('all_games_winner'));
-  assert.ok(veteran.includes('win_streak_5'));
-  assert.ok(veteran.includes('win_streak_10'));
-  assert.ok(veteran.includes('creation_idol'));
+
+  // Trivial archived achievements must NEVER be newly returned by evaluateAchievementSlugs
+  for (const archived of ARCHIVED_ACHIEVEMENT_SLUGS) {
+    assert.equal(veteran.includes(archived), false, `Archived slug ${archived} must not be newly granted`);
+  }
+  assert.ok(veteran.includes('listen_100h'));
+  assert.ok(veteran.includes('streak_60'));
+  assert.ok(veteran.includes('critic_25_reviews'));
+  assert.ok(veteran.includes('viral_review_15'));
+  assert.ok(veteran.includes('quests_daily_30'));
+  assert.ok(veteran.includes('quests_weekly_10'));
+  assert.ok(veteran.includes('secret_witching_hour'));
+  assert.ok(veteran.includes('secret_full_album_ritual'));
+  assert.ok(veteran.includes('secret_absolute_ninety'));
+  assert.ok(veteran.includes('secret_velvet_cipher'));
+  assert.ok(veteran.includes('secret_nocturnal_critic'));
   assert.ok(veteran.includes('meta_collector_20'));
   assert.ok(veteran.includes('meta_legend_35'));
-  assert.equal(veteran.length, 52);
+  assert.equal(veteran.length, 68 - ARCHIVED_ACHIEVEMENT_SLUGS.size);
 
   // Verify numeric progress reporting
   const partialMetrics = {
@@ -308,12 +353,13 @@ test('evaluateAchievementSlugs unlocks server-authoritative achievements accurat
     lyricsOpenedCount: 4,
     bestGameWinStreak: 3,
     uniqueTracksListened: 2,
+    totalListenSeconds: 7200,
   };
   assert.deepEqual(getAchievementProgress('secret_on_repeat', partialMetrics, false), { current: 6, target: 9 });
   assert.deepEqual(getAchievementProgress('win_streak_5', partialMetrics, false), { current: 3, target: 5 });
   assert.deepEqual(getAchievementProgress('discography_listener', partialMetrics, false), { current: 2, target: 3 });
   assert.deepEqual(getAchievementProgress('archive_completionist', partialMetrics, false), { current: 4, target: 12 });
-  assert.deepEqual(getAchievementProgress('meta_collector_20', partialMetrics, false), { current: 7, target: 20 });
+  assert.deepEqual(getAchievementProgress('listen_5h', partialMetrics, false), { current: 120, target: 300 });
 });
 
 

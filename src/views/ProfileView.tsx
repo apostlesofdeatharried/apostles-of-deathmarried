@@ -13,13 +13,16 @@ import {
   ReviewEditorTarget,
   ExistingUserReview,
 } from '../components/ReviewEditorModal.js';
-import type { ReviewItem } from '../types/index.js';
+import type { ReviewItem, QuestsPayload, QuestItem } from '../types/index.js';
 import {
   calculateLevelFromXp,
   safeJson,
   parsePrivacySettings,
   formatXpTransactionLabel,
   getStreakBonusPercent,
+  formatListeningTime,
+  DAILY_LISTEN_MAX_SECONDS,
+  DAILY_LISTEN_XP_CAP,
   REVIEW_CRITERIA,
   type PrivacySettings,
 } from '../utils/logic.js';
@@ -69,13 +72,17 @@ import {
   Music,
   FileText,
   Zap,
+  ScrollText,
+  Headphones,
+  Clock,
+  Gift,
 } from 'lucide-react';
 
 interface ProfileViewProps {
   targetNickname?: string;
 }
 
-type ProfileTab = 'overview' | 'achievements' | 'reviews' | 'community' | 'history' | 'inventory' | 'settings';
+type ProfileTab = 'overview' | 'quests' | 'achievements' | 'reviews' | 'community' | 'history' | 'inventory' | 'settings';
 type AchTierFilter = 'all' | 'easy' | 'medium' | 'hard';
 type AchStatusFilter = 'all' | 'unlocked' | 'in_progress' | 'locked';
 
@@ -93,7 +100,7 @@ const HiddenSectionCard: React.FC<{ nickname: string; label?: string }> = ({ nic
 
 export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
   const { lang } = useI18n();
-  const { user, openAuth, refresh } = useAuth();
+  const { user, loading: authLoading, openAuth, refresh } = useAuth();
 
   const [profile, setProfile] = useState<any>(null);
   const [loading, setLoading] = useState(true);
@@ -101,7 +108,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
   const [activeTab, setActiveTab] = useState<ProfileTab>(() => {
     try {
       const p = new URLSearchParams(window.location.search).get('tab');
-      if (p === 'overview' || p === 'achievements' || p === 'reviews' || p === 'community' || p === 'history' || p === 'inventory' || p === 'settings') {
+      if (p === 'overview' || p === 'quests' || p === 'achievements' || p === 'reviews' || p === 'community' || p === 'history' || p === 'inventory' || p === 'settings') {
         return p;
       }
     } catch {}
@@ -114,6 +121,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
       return false;
     }
   });
+
+  // Quests state (owner-only Stage 4)
+  const [questsData, setQuestsData] = useState<QuestsPayload | null>(null);
+  const [questsLoading, setQuestsLoading] = useState(false);
+  const [questsError, setQuestsError] = useState<string | null>(null);
+  const [claimingQuestId, setClaimingQuestId] = useState<string | null>(null);
+  const [claimedXpPop, setClaimedXpPop] = useState<{ key: string; xp: number } | null>(null);
 
   // History state
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -248,6 +262,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
       const nextTab = detail.tab;
       if (
         nextTab === 'overview' ||
+        nextTab === 'quests' ||
         nextTab === 'achievements' ||
         nextTab === 'reviews' ||
         nextTab === 'community' ||
@@ -267,10 +282,84 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
 
   // Reset owner-only tabs when viewing another user's profile
   useEffect(() => {
-    if (profile && !isOwnProfile && (activeTab === 'inventory' || activeTab === 'settings')) {
+    if (profile && !isOwnProfile && (activeTab === 'quests' || activeTab === 'inventory' || activeTab === 'settings')) {
       setActiveTab('overview');
     }
   }, [profile, isOwnProfile, activeTab]);
+
+  // Load Quests when viewing own profile
+  const fetchQuests = useCallback(async () => {
+    if (!isOwnProfile || !user?.id) return;
+    setQuestsLoading(true);
+    setQuestsError(null);
+    try {
+      const res = await authFetch('/api/quests', { cache: 'no-store' });
+      const data = await safeJson<QuestsPayload & { error?: string }>(res, {} as any);
+      if (res.ok && data && Array.isArray(data.daily)) {
+        setQuestsData(data);
+        window.dispatchEvent(
+          new CustomEvent('aod-quests-refresh', {
+            detail: { claimableCount: data.claimable_count },
+          })
+        );
+      } else {
+        setQuestsError(data?.error || (lang === 'ru' ? 'Не удалось загрузить задания.' : 'Failed to load quests.'));
+      }
+    } catch {
+      setQuestsError(lang === 'ru' ? 'Ошибка сети при загрузке заданий.' : 'Network error loading quests.');
+    } finally {
+      setQuestsLoading(false);
+    }
+  }, [isOwnProfile, user?.id, lang]);
+
+  useEffect(() => {
+    if (isOwnProfile && (activeTab === 'quests' || !questsData)) {
+      fetchQuests();
+    }
+  }, [isOwnProfile, activeTab, fetchQuests]);
+
+  const handleClaimQuest = async (quest: QuestItem) => {
+    if (!isOwnProfile || claimingQuestId) return;
+    const claimKey = `${quest.period}:${quest.id}`;
+    setClaimingQuestId(claimKey);
+    setQuestsError(null);
+    try {
+      const res = await authFetch('/api/quests/claim', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ quest_id: quest.id, period_type: quest.period }),
+      });
+      const data = await safeJson<any>(res, {});
+      if (!res.ok) {
+        setQuestsError(data?.error || (lang === 'ru' ? 'Не удалось забрать награду.' : 'Failed to claim reward.'));
+        return;
+      }
+      if (data.quests) {
+        setQuestsData(data.quests);
+      }
+      const gained = Number(data.xp_awarded || quest.xp_reward || 0);
+      if (gained > 0) {
+        setClaimedXpPop({ key: claimKey, xp: gained });
+        window.setTimeout(() => {
+          setClaimedXpPop((curr) => (curr?.key === claimKey ? null : curr));
+        }, 2000);
+      }
+      if (Array.isArray(data.newly_unlocked_achievements) && data.newly_unlocked_achievements.length > 0) {
+        dispatchAchievementUnlocked(data.newly_unlocked_achievements);
+      }
+      window.dispatchEvent(
+        new CustomEvent('aod-quests-refresh', {
+          detail: { claimableCount: Number(data.claimable_quests_count ?? data.quests?.claimable_count ?? 0) },
+        })
+      );
+      await fetchProfile({ silent: true });
+      refresh();
+    } catch {
+      setQuestsError(lang === 'ru' ? 'Ошибка соединения.' : 'Connection error.');
+    } finally {
+      setClaimingQuestId(null);
+    }
+  };
 
   // Load XP history when opening History tab
   const fetchHistory = useCallback(async () => {
@@ -316,7 +405,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
     setReviewsError(null);
     try {
       const res = await authFetch(
-        `/api/reviews?user_id=${encodeURIComponent(profile.id)}&sort=new&limit=60`,
+        `/api/reviews?user_id=${encodeURIComponent(profile.id)}&sort=newest&limit=60`,
         { cache: 'no-store' }
       );
       const data = await safeJson<{ reviews?: ReviewItem[]; error?: string }>(res, { reviews: [] });
@@ -333,7 +422,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
   }, [profile?.id, lang]);
 
   useEffect(() => {
-    if (profile?.id && (activeTab === 'reviews' || profileReviews.length === 0)) {
+    setProfileReviews([]);
+  }, [profile?.id]);
+
+  useEffect(() => {
+    if (profile?.id) {
       fetchProfileReviews();
     }
   }, [profile?.id, activeTab, fetchProfileReviews]);
@@ -708,6 +801,16 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
     profile?.equipped_banner,
   ]);
 
+  // Wait for auth session restoration before showing Guest wall on /profile
+  if (!lookupNickname && authLoading) {
+    return (
+      <div className="max-w-5xl mx-auto px-4 py-20 flex items-center justify-center gap-2.5 text-[#8e877e] font-mono text-xs">
+        <Loader2 className="w-4 h-4 animate-spin" />
+        <span>{lang === 'ru' ? 'Восстановление сессии...' : 'Restoring session...'}</span>
+      </div>
+    );
+  }
+
   // Guest / Not logged in viewing own /profile
   if (!lookupNickname) {
     return (
@@ -815,11 +918,25 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
   const featuredList: any[] = Array.isArray(profile.featuredAchievements) ? profile.featuredAchievements : [];
   const featuredSlugs: string[] = Array.isArray(profile.featured_achievements) ? profile.featured_achievements : [];
 
-  const tabs: Array<{ id: ProfileTab; label: string; icon: React.ReactNode; ownerOnly?: boolean }> = [
+  const claimableQuestsCount = isOwnProfile
+    ? Number(questsData?.claimable_count ?? profile.claimable_quests_count ?? 0)
+    : 0;
+  const totalListenSeconds = Math.max(0, Number(profile.total_listen_seconds || 0));
+  const dailyListenSeconds = Math.max(0, Number(profile.daily_listen_seconds || 0));
+  const dailyListenXpAwarded = Math.max(0, Number(profile.daily_listen_xp_awarded || 0));
+
+  const tabs: Array<{ id: ProfileTab; label: string; icon: React.ReactNode; ownerOnly?: boolean; badgeCount?: number }> = [
     {
       id: 'overview',
       label: lang === 'ru' ? 'Обзор и статистика' : 'Overview & Stats',
       icon: <Gamepad2 className="w-3.5 h-3.5" />,
+    },
+    {
+      id: 'quests',
+      label: lang === 'ru' ? 'Задания' : 'Quests',
+      icon: <ScrollText className="w-3.5 h-3.5" />,
+      ownerOnly: true,
+      badgeCount: claimableQuestsCount,
     },
     {
       id: 'achievements',
@@ -1021,12 +1138,18 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
               </div>
             </div>
 
-            <div className="flex items-center gap-4 font-mono text-xs tabular-nums shrink-0 sm:pl-4 sm:border-l sm:border-white/[0.07]">
+            <div className="flex flex-wrap items-center gap-4 font-mono text-xs tabular-nums shrink-0 sm:pl-4 sm:border-l sm:border-white/[0.07]">
               <div>
                 <div className="text-[10px] uppercase tracking-wider text-[#736c64]">
                   {lang === 'ru' ? 'Баланс' : 'Balance'}
                 </div>
                 <div className="text-[#f2eee9] font-semibold">{profile.xp} XP</div>
+              </div>
+              <div>
+                <div className="text-[10px] uppercase tracking-wider text-[#736c64]">
+                  {lang === 'ru' ? 'Наслушано' : 'Listened'}
+                </div>
+                <div className="text-[#ded8ce]">{formatListeningTime(totalListenSeconds, lang)}</div>
               </div>
               <div>
                 <div className="text-[10px] uppercase tracking-wider text-[#736c64]">
@@ -1067,6 +1190,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
             >
               {tab.icon}
               <span>{tab.label}</span>
+              {tab.badgeCount && tab.badgeCount > 0 ? (
+                <span className="inline-flex items-center justify-center min-w-[16px] h-4 px-1 rounded-full bg-[#821c2c] border border-[#e5a85c]/65 text-[9px] font-semibold text-[#f8e6c6] tabular-nums">
+                  {tab.badgeCount}
+                </span>
+              ) : null}
             </button>
           );
         })}
@@ -1209,6 +1337,45 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
             </div>
           </div>
 
+          {/* Real Listening Time Card (Stage 4) */}
+          <div className="rounded-xl aod-liquid-glass-card border border-white/[0.09] p-4 sm:p-5 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <h2 className="font-mono text-xs uppercase tracking-[0.14em] text-[#ded8ce] flex items-center gap-2">
+                <Headphones className="w-3.5 h-3.5 text-[#c94a5e]" />
+                {lang === 'ru' ? 'Наслушано в архиве' : 'Archive Listening Time'}
+              </h2>
+              <span className="font-mono text-sm sm:text-base font-semibold text-[#f2eee9] tabular-nums">
+                {formatListeningTime(totalListenSeconds, lang)}
+              </span>
+            </div>
+
+            {isOwnProfile && (
+              <div className="space-y-2 pt-1 border-t border-white/[0.06]">
+                <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tabular-nums">
+                  <span className="text-[#9c9488]">
+                    {lang === 'ru'
+                      ? `Сегодня засчитано: ${Math.min(60, Math.floor(dailyListenSeconds / 60))} / ${Math.floor(DAILY_LISTEN_MAX_SECONDS / 60)} мин`
+                      : `Today counted: ${Math.min(60, Math.floor(dailyListenSeconds / 60))} / ${Math.floor(DAILY_LISTEN_MAX_SECONDS / 60)} min`}
+                  </span>
+                  <span className="text-[#7ed6a3]">
+                    +{dailyListenXpAwarded} / {DAILY_LISTEN_XP_CAP} XP {lang === 'ru' ? 'сегодня' : 'today'}
+                  </span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-white/[0.07] overflow-hidden">
+                  <div
+                    className="h-full bg-gradient-to-r from-[#821c2c] via-[#c94a5e] to-[#d4af68] transition-all duration-300"
+                    style={{ width: `${Math.min(100, Math.round((dailyListenSeconds / DAILY_LISTEN_MAX_SECONDS) * 100))}%` }}
+                  />
+                </div>
+                <p className="text-[11px] text-[#7c756c] leading-relaxed">
+                  {lang === 'ru'
+                    ? '+10 XP за каждые 10 минут чистого прослушивания треков в плеере (до 60 минут / +60 XP в сутки по МСК; звук должен быть включён, до 3 повторов одного трека подряд).'
+                    : '+10 XP per 10 minutes of active unmuted playback (up to 60 min / +60 XP per MSK day; up to 3 consecutive repeats of the same track).'}
+                </p>
+              </div>
+            )}
+          </div>
+
           {/* Featured Showcase Achievements */}
           <div className="rounded-lg border border-white/[0.08] bg-[#0e0d12] p-4 space-y-3">
             <div className="flex items-center justify-between">
@@ -1256,6 +1423,238 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
           </div>
         </div>
       )}
+
+      {/* TAB 1.5: ЗАДАНИЯ (ЕЖЕДНЕВНЫЕ И ЕЖЕНЕДЕЛЬНЫЕ КВЕСТЫ — STAGE 4) */}
+      {activeTab === 'quests' && isOwnProfile && (() => {
+        const formatResetLabel = (iso?: string) => {
+          if (!iso) return '00:00 МСК';
+          const diffMs = Math.max(0, Date.parse(iso) - Date.now());
+          const totalMin = Math.floor(diffMs / 60000);
+          const days = Math.floor(totalMin / 1440);
+          const hours = Math.floor((totalMin % 1440) / 60);
+          const mins = totalMin % 60;
+          if (lang === 'ru') {
+            if (days > 0) return `через ${days} д ${hours} ч`;
+            return `через ${hours} ч ${mins} мин`;
+          }
+          if (days > 0) return `in ${days}d ${hours}h`;
+          return `in ${hours}h ${mins}m`;
+        };
+
+        const formatQuestProgressText = (q: QuestItem) => {
+          if (q.unit === 'minutes') {
+            const curMin = Math.min(Math.round(q.target / 60), Math.floor(q.progress / 60));
+            const tgtMin = Math.max(1, Math.round(q.target / 60));
+            return `${curMin} / ${tgtMin} ${lang === 'ru' ? 'мин' : 'min'}`;
+          }
+          return `${Math.min(q.target, q.progress)} / ${q.target}`;
+        };
+
+        const renderQuestCard = (q: QuestItem, highlightBonus = false) => {
+          const claimKey = `${q.period}:${q.id}`;
+          const pct = Math.min(100, Math.round((Math.min(q.target, q.progress) / Math.max(1, q.target)) * 100));
+          const isClaiming = claimingQuestId === claimKey;
+          const justClaimed = claimedXpPop?.key === claimKey;
+
+          return (
+            <div
+              key={claimKey}
+              className={`relative rounded-xl border p-4 transition-colors duration-200 flex flex-col justify-between gap-3 ${
+                q.is_claimed
+                  ? 'border-[#2f5e42]/55 bg-[#0e1712]/80'
+                  : q.can_claim
+                    ? highlightBonus
+                      ? 'aod-liquid-glass-card border-[#e5a85c]/65 shadow-[0_0_24px_rgba(168,43,62,0.28)]'
+                      : 'aod-liquid-glass-card border-[#c94a5e]/60'
+                    : 'aod-gothic-card border-white/[0.08]'
+              }`}
+            >
+              {justClaimed && (
+                <div className="pointer-events-none absolute -top-2.5 right-4 px-2.5 py-0.5 rounded-full bg-[#1a3827] border border-[#64c9a3]/70 font-mono text-xs font-semibold text-[#9ff0c8] shadow-lg animate-bounce tabular-nums">
+                  +{claimedXpPop.xp} XP
+                </div>
+              )}
+
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0 space-y-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {highlightBonus && <Gift className="w-4 h-4 text-[#f0c784] shrink-0" />}
+                    <h3 className="text-sm font-medium text-[#f2eee9] leading-snug">
+                      {lang === 'ru' ? q.title_ru : q.title_en}
+                    </h3>
+                  </div>
+                  <p className="text-xs text-[#9c9488] leading-relaxed">
+                    {lang === 'ru' ? q.desc_ru : q.desc_en}
+                  </p>
+                </div>
+
+                <span
+                  className={`shrink-0 font-mono text-xs font-semibold px-2.5 py-1 rounded-md border tabular-nums ${
+                    q.is_claimed
+                      ? 'border-[#2f5e42]/60 bg-[#102016] text-[#7ed6a3]'
+                      : highlightBonus
+                        ? 'border-[#e5a85c]/55 bg-[#2a1f10]/85 text-[#f6d99a]'
+                        : 'border-[#9e283b]/45 bg-[#260f16]/80 text-[#f2bcc6]'
+                  }`}
+                >
+                  +{q.xp_reward} XP
+                </span>
+              </div>
+
+              <div className="space-y-2 pt-1 border-t border-white/[0.06]">
+                <div className="flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums">
+                  <span className="text-[#8e877e]">{formatQuestProgressText(q)}</span>
+                  <span className={q.is_claimed ? 'text-[#7ed6a3]' : q.is_completed ? 'text-[#f0c784]' : 'text-[#8e877e]'}>
+                    {pct}%
+                  </span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-white/[0.07] overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-300 ${
+                      q.is_claimed
+                        ? 'bg-[#4fb37a]'
+                        : q.can_claim
+                          ? 'bg-gradient-to-r from-[#a82b3e] to-[#e5a85c]'
+                          : 'bg-[#821c2c]'
+                    }`}
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
+
+                <div className="flex items-center justify-end pt-1">
+                  {q.is_claimed ? (
+                    <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-[#7ed6a3]">
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      {lang === 'ru' ? 'Награда получена' : 'Claimed'}
+                    </span>
+                  ) : q.can_claim ? (
+                    <button
+                      type="button"
+                      disabled={isClaiming}
+                      onClick={() => handleClaimQuest(q)}
+                      className="aod-crimson-sheen inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-[#781929] to-[#a82b3e] hover:from-[#8f1f32] hover:to-[#c2364c] border border-[#e5a85c]/55 font-mono text-xs uppercase tracking-wider text-white shadow-[0_4px_16px_rgba(130,28,44,0.4)] transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      {isClaiming ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5 text-[#f6d99a]" />}
+                      <span>{lang === 'ru' ? `Забрать +${q.xp_reward} XP` : `Claim +${q.xp_reward} XP`}</span>
+                    </button>
+                  ) : (
+                    <span className="font-mono text-[10px] uppercase tracking-wider text-[#6e675e]">
+                      {lang === 'ru' ? 'В процессе' : 'In progress'}
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+          );
+        };
+
+        return (
+          <div className="space-y-6">
+            {/* Quests Overview Banner */}
+            <div className="rounded-xl aod-liquid-glass-card border border-white/[0.1] p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="space-y-1">
+                <div className="inline-flex items-center gap-2 font-mono text-[10px] uppercase tracking-[0.22em] text-[#d96a7d]">
+                  <ScrollText className="w-3.5 h-3.5" />
+                  <span>{lang === 'ru' ? 'Ритуалы архива · Время МСК' : 'Archive Rituals · Moscow Time'}</span>
+                </div>
+                <h2 className="font-display text-2xl sm:text-3xl text-[#f5f1ea] uppercase tracking-[0.06em]">
+                  {lang === 'ru' ? 'Ежедневные и еженедельные задания' : 'Daily & Weekly Quests'}
+                </h2>
+                <p className="text-xs text-[#9c9488] max-w-2xl">
+                  {lang === 'ru'
+                    ? 'Выполняйте задания в архиве, играх и рецензиях, чтобы стабильно расти по уровням. За все 3 ежедневных задания полагается бонус +30 XP.'
+                    : 'Complete archive, game, and review quests for steady progression. Finish all 3 daily quests to unlock a +30 XP bonus.'}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0 font-mono text-[11px] tabular-nums">
+                <div className="px-3 py-1.5 rounded-lg bg-black/40 border border-white/[0.08] text-[#c7c0b6] flex items-center gap-1.5">
+                  <Clock className="w-3.5 h-3.5 text-[#c94a5e]" />
+                  <span>
+                    {lang === 'ru' ? 'День' : 'Daily'}: {formatResetLabel(questsData?.daily_reset_at)}
+                  </span>
+                </div>
+                <div className="px-3 py-1.5 rounded-lg bg-black/40 border border-white/[0.08] text-[#c7c0b6] flex items-center gap-1.5">
+                  <Clock className="w-3.5 h-3.5 text-[#d4af68]" />
+                  <span>
+                    {lang === 'ru' ? 'Неделя' : 'Weekly'}: {formatResetLabel(questsData?.weekly_reset_at)}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {questsError && (
+              <div className="p-3.5 rounded-xl bg-[#2a0f15]/85 border border-[#c94a5e]/45 text-xs text-[#f5c0ca] flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 text-[#e87085]" />
+                <span>{questsError}</span>
+              </div>
+            )}
+
+            {questsLoading && !questsData ? (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 animate-pulse">
+                {[1, 2, 3, 4].map((n) => (
+                  <div key={n} className="h-36 rounded-xl bg-[#100f14] border border-white/[0.06]" />
+                ))}
+              </div>
+            ) : questsData ? (
+              <>
+                {/* Daily Quests + All-3 Bonus */}
+                <section className="space-y-3">
+                  <div className="flex items-center justify-between gap-2 px-1">
+                    <h3 className="font-mono text-xs uppercase tracking-[0.16em] text-[#e8909c]">
+                      {lang === 'ru' ? 'Ежедневные задания (00:00 МСК)' : 'Daily Quests (00:00 MSK)'}
+                    </h3>
+                    <span className="font-mono text-[11px] text-[#8e877e] tabular-nums">
+                      {questsData.daily.filter((q) => q.is_completed).length} / {questsData.daily.length}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                    {questsData.daily.map((q) => renderQuestCard(q, false))}
+                  </div>
+                  <div>
+                    {renderQuestCard(
+                      {
+                        id: questsData.daily_bonus.id,
+                        period: 'daily',
+                        title_ru: 'Бонус дня: все 3 задания',
+                        title_en: 'Daily Bonus: All 3 Quests',
+                        desc_ru: 'Завершите все 3 ежедневных задания архива, чтобы забрать дополнительную награду.',
+                        desc_en: 'Complete all 3 daily archive quests to claim an extra bonus reward.',
+                        progress: questsData.daily_bonus.completed_count,
+                        target: questsData.daily_bonus.total_count,
+                        unit: 'count',
+                        xp_reward: questsData.daily_bonus.xp_reward,
+                        icon: 'gift',
+                        is_completed: questsData.daily_bonus.is_completed,
+                        is_claimed: questsData.daily_bonus.is_claimed,
+                        can_claim: questsData.daily_bonus.can_claim,
+                        completed_at: null,
+                        claimed_at: null,
+                      },
+                      true
+                    )}
+                  </div>
+                </section>
+
+                {/* Weekly Quests */}
+                <section className="space-y-3 pt-2">
+                  <div className="flex items-center justify-between gap-2 px-1">
+                    <h3 className="font-mono text-xs uppercase tracking-[0.16em] text-[#f0c784]">
+                      {lang === 'ru' ? 'Еженедельные испытания (Пн 00:00 МСК)' : 'Weekly Challenges (Mon 00:00 MSK)'}
+                    </h3>
+                    <span className="font-mono text-[11px] text-[#8e877e] tabular-nums">
+                      {questsData.weekly.filter((q) => q.is_completed).length} / {questsData.weekly.length}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                    {questsData.weekly.map((q) => renderQuestCard(q, false))}
+                  </div>
+                </section>
+              </>
+            ) : null}
+          </div>
+        );
+      })()}
 
       {/* TAB 2: ДОСТИЖЕНИЯ */}
       {activeTab === 'achievements' && (() => {
@@ -1345,7 +1744,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
 
                   <p className="text-xs text-[#9c9488] leading-relaxed">
                     {isSecretLocked
-                      ? '???'
+                      ? lang === 'ru'
+                        ? ach.desc_ru || 'Секретное условие скрыто во тьме архива'
+                        : ach.desc_en || 'Secret condition hidden in the dark archive'
                       : lang === 'ru'
                         ? ach.desc_ru
                         : ach.desc_en}
@@ -1369,20 +1770,24 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
                     <span className={`px-1.5 py-0.2 rounded border text-[9px] uppercase tracking-wider ${statusTag.cls}`}>
                       {statusTag.label}
                     </span>
-                    <span className={isUnlocked ? 'text-[#7ed6a3]' : isInProgress ? 'text-[#f0c784]' : 'text-[#7b746b]'}>
-                      {isSecretLocked ? '???' : `${progCurrent} / ${progTarget}`}
-                    </span>
+                    {!isSecretLocked && (
+                      <span className={isUnlocked ? 'text-[#7ed6a3]' : isInProgress ? 'text-[#f0c784]' : 'text-[#7b746b]'}>
+                        {`${progCurrent} / ${progTarget}`}
+                      </span>
+                    )}
                   </div>
                 </div>
 
-                <div className="h-1.5 w-full rounded-full bg-white/[0.07] overflow-hidden">
-                  <div
-                    className={`h-full transition-all duration-300 ${
-                      isUnlocked ? 'bg-[#4fb37a]' : isInProgress ? 'bg-[#a4283c]' : 'bg-white/[0.15]'
-                    }`}
-                    style={{ width: `${progPct}%` }}
-                  />
-                </div>
+                {!isSecretLocked && (
+                  <div className="h-1.5 w-full rounded-full bg-white/[0.07] overflow-hidden">
+                    <div
+                      className={`h-full transition-all duration-300 ${
+                        isUnlocked ? 'bg-[#4fb37a]' : isInProgress ? 'bg-[#a4283c]' : 'bg-white/[0.15]'
+                      }`}
+                      style={{ width: `${progPct}%` }}
+                    />
+                  </div>
+                )}
 
                 {isOwnProfile && isUnlocked && (
                   <div className="flex items-center justify-between pt-1">

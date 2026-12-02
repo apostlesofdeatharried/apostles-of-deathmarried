@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   calculateLevelFromXp,
+  getCumulativeXpForLevel,
+  formatListeningTime,
   getQuizQuestionXp,
   calculateQuizScoreByDifficulty,
   calculateQuizScore,
@@ -32,34 +34,45 @@ import {
 } from './logic';
 import { prepareAndUploadMedia, DIRECT_S3_THRESHOLD_BYTES } from './mediaCompression';
 
-test('calculateLevelFromXp maps balanced XP thresholds smoothly without multi-level jumps', () => {
+test('calculateLevelFromXp maps Stage 4 non-linear XP thresholds smoothly without multi-level jumps', () => {
   const lvl1 = calculateLevelFromXp(0);
   assert.equal(lvl1.level, 1);
   assert.equal(lvl1.progressPercent, 0);
-  assert.equal(lvl1.nextLevelXp, 100);
+  assert.equal(lvl1.nextLevelXp, 120);
 
-  const lvl1Mid = calculateLevelFromXp(50);
+  const lvl1Mid = calculateLevelFromXp(60);
   assert.equal(lvl1Mid.level, 1);
   assert.equal(lvl1Mid.progressPercent, 50);
 
-  const lvl2 = calculateLevelFromXp(100);
+  const lvl2 = calculateLevelFromXp(120);
   assert.equal(lvl2.level, 2);
+  assert.equal(lvl2.nextLevelXp, 220); // 340 - 120
 
-  // One strong quiz (75-95 XP) from 0 XP should not jump straight past Level 2
+  // One strong quiz (~25 XP) or daily activity from 0 XP never jumps multiple levels
   const afterOneQuiz = calculateLevelFromXp(85);
   assert.equal(afterOneQuiz.level, 1);
 
-  const lvl3 = calculateLevelFromXp(305);
+  const lvl3 = calculateLevelFromXp(340);
   assert.equal(lvl3.level, 3);
+  assert.equal(lvl3.nextLevelXp, 340); // 680 - 340
 
-  const highLvl = calculateLevelFromXp(1000);
+  const lvl4 = calculateLevelFromXp(680);
+  assert.equal(lvl4.level, 4);
+  assert.equal(getCumulativeXpForLevel(4), Math.floor(120 * Math.pow(4, 1.85)));
+
+  const highLvl = calculateLevelFromXp(1600);
   assert.equal(highLvl.level, 5);
+
+  // formatListeningTime helper
+  assert.equal(formatListeningTime(0, 'ru'), '0 мин');
+  assert.equal(formatListeningTime(3660, 'ru'), '1 ч 1 мин');
+  assert.equal(formatListeningTime(7500, 'en'), '2h 5m');
 });
 
-test('Daily Quiz difficulty XP (10/15/25) and mini-game rewards (15-20 XP) are balanced', () => {
-  assert.equal(getQuizQuestionXp(1), 10);
-  assert.equal(getQuizQuestionXp(2), 15);
-  assert.equal(getQuizQuestionXp(3), 25);
+test('Daily Quiz difficulty XP (4/5/6) and mini-game rewards (15-20 XP) are balanced for Stage 4', () => {
+  assert.equal(getQuizQuestionXp(1), 4);
+  assert.equal(getQuizQuestionXp(2), 5);
+  assert.equal(getQuizQuestionXp(3), 6);
 
   const byDiff = calculateQuizScoreByDifficulty([
     { isCorrect: true, difficulty: 1 },
@@ -67,16 +80,16 @@ test('Daily Quiz difficulty XP (10/15/25) and mini-game rewards (15-20 XP) are b
     { isCorrect: false, difficulty: 3 },
     { isCorrect: true, difficulty: 3 },
   ]);
-  assert.equal(byDiff.totalXp, 50); // 10 + 15 + 25
+  assert.equal(byDiff.totalXp, 15); // 4 + 5 + 6
   assert.equal(byDiff.speedBonus, 0);
 
   const zero = calculateQuizScore(5, 0, 10);
   assert.equal(zero.totalXp, 0);
 
   const balanced = calculateQuizScore(5, 5, 10);
-  assert.equal(balanced.baseScore, 75);
+  assert.equal(balanced.baseScore, 25);
   assert.equal(balanced.speedBonus, 0);
-  assert.equal(balanced.totalXp, 75);
+  assert.equal(balanced.totalXp, 25);
 
   // Mini-games: 15-20 XP on win, 5 XP on participation
   assert.equal(calculateMiniGameXp(false, 5), 5);

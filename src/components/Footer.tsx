@@ -1,12 +1,44 @@
-import React from 'react';
+import React, { useRef, useState } from 'react';
 import { useI18n } from '../context/I18nContext.js';
 import { usePlayer } from '../context/PlayerContext.js';
+import { authFetch, useAuth } from '../context/AuthContext.js';
+import { dispatchAchievementUnlocked } from './AchievementToast.js';
+import { safeJson } from '../utils/logic.js';
 import { GothicSectionDivider } from './GothicOrnament.js';
 import { Send, Bot, Mail, ShieldAlert } from 'lucide-react';
 
 export const Footer: React.FC = () => {
   const { t, lang } = useI18n();
   const { isVisible: playerVisible } = usePlayer();
+  const { user, refresh } = useAuth();
+  const [sealPulse, setSealPulse] = useState(false);
+  const sealClicksRef = useRef(0);
+  const sealUnlockedRef = useRef(false);
+
+  const handleObsidianSealClick = () => {
+    sealClicksRef.current += 1;
+    setSealPulse(true);
+    window.setTimeout(() => setSealPulse(false), 240);
+
+    if (sealClicksRef.current >= 3 && !sealUnlockedRef.current && user) {
+      sealUnlockedRef.current = true;
+      authFetch('/api/achievements/easter-egg', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key: 'velvet_cipher' }),
+      })
+        .then((res) => (res.ok ? safeJson<any>(res, null) : null))
+        .then((data) => {
+          if (data?.newly_unlocked_achievements?.length > 0) {
+            dispatchAchievementUnlocked(data.newly_unlocked_achievements);
+            refresh();
+          }
+        })
+        .catch(() => {
+          sealUnlockedRef.current = false;
+        });
+    }
+  };
 
   return (
     <footer
@@ -69,11 +101,26 @@ export const Footer: React.FC = () => {
         </div>
 
         <div className="pt-4 flex flex-col sm:flex-row items-center justify-between gap-2 text-[10px] font-mono text-[#736c64] tracking-wider uppercase text-center sm:text-left">
-          <div>© {new Date().getFullYear()} · {lang === 'ru' ? 'Некоммерческий музыкальный архив' : 'Non-commercial music archive'}</div>
+          <div className="inline-flex items-center gap-2">
+            <span>© {new Date().getFullYear()} · {lang === 'ru' ? 'Некоммерческий музыкальный архив' : 'Non-commercial music archive'}</span>
+            <button
+              type="button"
+              onClick={handleObsidianSealClick}
+              aria-label="Archive seal"
+              className={`inline-flex items-center justify-center w-4 h-4 rounded-full text-[9px] transition-all duration-200 cursor-pointer select-none ${
+                sealPulse
+                  ? 'text-[#e8909c] scale-125 drop-shadow-[0_0_6px_rgba(201,74,94,0.8)]'
+                  : 'text-[#524c45] hover:text-[#9e283b]'
+              }`}
+            >
+              ✦
+            </button>
+          </div>
           <div>{lang === 'ru' ? 'Дискография, творчество и сообщество' : 'Discography, community & creations'}</div>
         </div>
       </div>
     </footer>
   );
 };
+
 

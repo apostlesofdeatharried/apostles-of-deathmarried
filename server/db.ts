@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import path from 'path';
 import fs from 'fs';
 import bcrypt from 'bcryptjs';
-import { ACHIEVEMENT_CATALOG } from './accountSecurity.js';
+import { ACHIEVEMENT_CATALOG, ARCHIVED_ACHIEVEMENT_SLUGS } from './accountSecurity.js';
 
 const isVercel = Boolean(process.env.VERCEL);
 const bundledDbPath = path.resolve(process.cwd(), 'data', 'apostles.db');
@@ -11,10 +11,11 @@ function resolveWritableDbPath(): string {
   if (process.env.NODE_ENV === 'test' && process.env.APOSTLES_DB_PATH) {
     return process.env.APOSTLES_DB_PATH;
   }
-  const hasSupabase = Boolean(
-    process.env.SUPABASE_URL?.trim() && process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()
+  const hasRemoteStorage = Boolean(
+    (process.env.S3_BUCKET?.trim() && process.env.S3_ACCESS_KEY_ID?.trim() && process.env.S3_SECRET_ACCESS_KEY?.trim()) ||
+    (process.env.SUPABASE_URL?.trim() && process.env.SUPABASE_SERVICE_ROLE_KEY?.trim())
   );
-  const allowBundledCopy = !hasSupabase || process.env.NODE_ENV === 'test';
+  const allowBundledCopy = !hasRemoteStorage || process.env.NODE_ENV === 'test';
 
   if (isVercel) {
     const tmpDir = '/tmp';
@@ -379,13 +380,14 @@ export function ensureAchievementsCatalogSynced(targetDb: Database.Database = db
       rarity = @rarity,
       difficulty_tier = @difficulty_tier,
       is_secret = @is_secret,
+      is_archived = @is_archived,
       icon = @icon,
       xp_reward = @xp_reward
     WHERE id = @existing_id
   `);
   const upsertById = targetDb.prepare(`
-    INSERT INTO achievements (id, slug, title_ru, title_en, desc_ru, desc_en, condition_ru, condition_en, category, rarity, difficulty_tier, is_secret, icon, xp_reward)
-    VALUES (@id, @slug, @title_ru, @title_en, @desc_ru, @desc_en, @condition_ru, @condition_en, @category, @rarity, @difficulty_tier, @is_secret, @icon, @xp_reward)
+    INSERT INTO achievements (id, slug, title_ru, title_en, desc_ru, desc_en, condition_ru, condition_en, category, rarity, difficulty_tier, is_secret, is_archived, icon, xp_reward)
+    VALUES (@id, @slug, @title_ru, @title_en, @desc_ru, @desc_en, @condition_ru, @condition_en, @category, @rarity, @difficulty_tier, @is_secret, @is_archived, @icon, @xp_reward)
     ON CONFLICT(id) DO UPDATE SET
       slug = excluded.slug,
       title_ru = excluded.title_ru,
@@ -398,17 +400,22 @@ export function ensureAchievementsCatalogSynced(targetDb: Database.Database = db
       rarity = excluded.rarity,
       difficulty_tier = excluded.difficulty_tier,
       is_secret = excluded.is_secret,
+      is_archived = excluded.is_archived,
       icon = excluded.icon,
       xp_reward = excluded.xp_reward
   `);
 
   targetDb.transaction(() => {
     for (const ach of ACHIEVEMENT_CATALOG) {
+      const payload = {
+        ...ach,
+        is_archived: ARCHIVED_ACHIEVEMENT_SLUGS.has(ach.slug) ? 1 : (ach.is_archived ? 1 : 0),
+      };
       const existingBySlug = findBySlug.get(ach.slug) as { id: string } | undefined;
       if (existingBySlug && existingBySlug.id !== ach.id) {
-        updateByExistingId.run({ ...ach, existing_id: existingBySlug.id });
+        updateByExistingId.run({ ...payload, existing_id: existingBySlug.id });
       } else {
-        upsertById.run(ach);
+        upsertById.run(payload);
       }
     }
   })();
@@ -610,7 +617,8 @@ export function ensureSchemaAndMigrations(targetDb: Database.Database = db) {
       desc_ru TEXT NOT NULL,
       desc_en TEXT NOT NULL,
       icon TEXT NOT NULL DEFAULT 'rose',
-      xp_reward INTEGER NOT NULL DEFAULT 50
+      xp_reward INTEGER NOT NULL DEFAULT 50,
+      is_archived INTEGER NOT NULL DEFAULT 0
     );
 
     CREATE TABLE IF NOT EXISTS user_achievements (
@@ -1298,6 +1306,7 @@ export function ensureSchemaAndMigrations(targetDb: Database.Database = db) {
   ensureColumn('achievements', 'condition_en', 'TEXT');
   ensureColumn('achievements', 'difficulty_tier', "TEXT NOT NULL DEFAULT 'easy'");
   ensureColumn('achievements', 'is_secret', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('achievements', 'is_archived', 'INTEGER NOT NULL DEFAULT 0');
 
   try {
     ensureAchievementsCatalogSynced(targetDb);
@@ -1572,6 +1581,59 @@ export function ensureSchemaAndMigrations(targetDb: Database.Database = db) {
     `);
   } catch (err) {
     recordMigrationError('reactions:unified_emoji_upgrade', err);
+  }
+
+  // --------------------------------------------------------------------------
+  // STAGE 4: LISTENING TIME TRACKING, QUESTS, ARCHIVED ACHIEVEMENTS & PROFILE AUTO-HEAL
+  // Strictly additive & non-destructive — NEVER alters existing XP, levels, streaks, or unlocks.
+  // --------------------------------------------------------------------------
+  ensureColumn('profiles', 'display_name', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('profiles', 'avatar_url', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn('profiles', 'level', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn('profiles', 'xp', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('profiles', 'total_xp', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('profiles', 'daily_streak', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('profiles', 'total_listen_seconds', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('profiles', 'daily_listen_seconds', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('profiles', 'daily_listen_date', 'TEXT');
+  ensureColumn('profiles', 'daily_listen_xp_awarded', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('profiles', 'last_listen_heartbeat_at', 'TEXT');
+
+  try {
+    targetDb.exec(`
+      CREATE TABLE IF NOT EXISTS user_quest_progress (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        quest_id TEXT NOT NULL,
+        period_type TEXT NOT NULL CHECK(period_type IN ('daily', 'weekly')),
+        period_key TEXT NOT NULL,
+        progress INTEGER NOT NULL DEFAULT 0,
+        target INTEGER NOT NULL DEFAULT 1,
+        completed_at TEXT,
+        claimed_at TEXT,
+        xp_reward INTEGER NOT NULL DEFAULT 0,
+        meta_json TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+        UNIQUE(user_id, quest_id, period_key)
+      );
+      CREATE INDEX IF NOT EXISTS idx_user_quest_progress_lookup
+        ON user_quest_progress(user_id, period_type, period_key);
+    `);
+  } catch (err) {
+    recordMigrationError('quests:create_tables', err);
+  }
+
+  // Auto-heal any legacy user row missing a matching profiles row so login & profile endpoints never 404/500
+  try {
+    targetDb.exec(`
+      INSERT OR IGNORE INTO profiles (user_id, display_name, avatar_url, level, xp, total_xp, daily_streak)
+      SELECT u.id, u.nickname, '', 1, 0, 0, 0
+      FROM users u
+      WHERE NOT EXISTS (SELECT 1 FROM profiles p WHERE p.user_id = u.id);
+    `);
+  } catch (err) {
+    recordMigrationError('profiles:auto_heal_missing', err);
   }
 }
 

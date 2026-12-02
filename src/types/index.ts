@@ -50,6 +50,10 @@ export interface UserProfile {
   reverse_track_wins?: number | null;
   speed_track_played?: number | null;
   speed_track_wins?: number | null;
+  total_listen_seconds?: number;
+  daily_listen_seconds?: number;
+  daily_listen_xp_awarded?: number;
+  claimable_quests_count?: number;
 }
 
 export interface RatingSummary {
@@ -144,10 +148,12 @@ export interface Achievement {
   rarity?: AchievementRarity;
   difficulty_tier?: 'easy' | 'medium' | 'hard';
   is_secret?: boolean;
+  isSecret?: boolean;
+  is_archived?: boolean;
   progress?: {
     current: number;
     target: number;
-  };
+  } | null;
   icon: string;
   unlocked_at?: string | null;
   is_unlocked?: boolean;
@@ -454,5 +460,43 @@ export interface SiteNewsItem {
   author_nickname?: string;
   created_at: string;
   reactions?: ReactionSummary;
+}
+
+export interface QuestItem {
+  id: string;
+  period: 'daily' | 'weekly';
+  title_ru: string;
+  title_en: string;
+  desc_ru: string;
+  desc_en: string;
+  progress: number;
+  target: number;
+  unit: 'count' | 'minutes';
+  xp_reward: number;
+  icon: string;
+  is_completed: boolean;
+  is_claimed: boolean;
+  can_claim: boolean;
+  completed_at: string | null;
+  claimed_at: string | null;
+}
+
+export interface QuestsPayload {
+  daily: QuestItem[];
+  weekly: QuestItem[];
+  daily_bonus: {
+    id: string;
+    xp_reward: number;
+    completed_count: number;
+    total_count: number;
+    is_completed: boolean;
+    is_claimed: boolean;
+    can_claim: boolean;
+  };
+  claimable_count: number;
+  daily_reset_at: string;
+  weekly_reset_at: string;
+  msk_date: string;
+  msk_week: string;
 }
 

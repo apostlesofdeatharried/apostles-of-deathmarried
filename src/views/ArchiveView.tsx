@@ -198,6 +198,28 @@ export const ArchiveView: React.FC = () => {
   const { user, refresh } = useAuth();
   const lyricsEventTrackedRef = useRef<Set<string>>(new Set());
 
+  useEffect(() => {
+    if (!user?.id) return;
+    const mskDayKey = new Date(Date.now() + 3 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const storageKey = `aod_archive_visit_${user.id}_${mskDayKey}`;
+    try {
+      if (sessionStorage.getItem(storageKey)) return;
+      sessionStorage.setItem(storageKey, '1');
+    } catch {}
+    authFetch('/api/quests/archive-visit', { method: 'POST' })
+      .then((res) => (res.ok ? safeJson<any>(res, null) : null))
+      .then((data) => {
+        if (typeof data?.claimable_quests_count === 'number') {
+          window.dispatchEvent(
+            new CustomEvent('aod-quests-refresh', {
+              detail: { claimableCount: data.claimable_quests_count },
+            })
+          );
+        }
+      })
+      .catch(() => {});
+  }, [user?.id]);
+
   const [albums, setAlbums] = useState<Album[]>(() => archiveCache?.albums || []);
   const [singles, setSingles] = useState<Single[]>(() => archiveCache?.singles || []);
   const [selectedAlbum, setSelectedAlbum] = useState<Album | null>(null);

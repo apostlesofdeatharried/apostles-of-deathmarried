@@ -3,7 +3,7 @@ import { useAuth, authFetch } from '../context/AuthContext.js';
 import { useI18n } from '../context/I18nContext.js';
 import { usePlayer } from '../context/PlayerContext.js';
 import { ReviewCatalogItem, ReviewItem, ReviewTargetType } from '../types/index.js';
-import { REVIEW_CRITERIA, fetchWithTimeout, safeJson } from '../utils/logic.js';
+import { REVIEW_CRITERIA, safeJson } from '../utils/logic.js';
 import { formatHandle, renderEquippedBadge, renderEquippedTitle } from '../utils/cosmetics.js';
 import { formatReviewDate, getScoreVisualStyle } from '../utils/reviewTheme.js';
 import { ProxiedImage } from '../components/ProxiedMedia.js';
@@ -71,12 +71,8 @@ export const ReviewsView: React.FC = () => {
   const loadCatalog = useCallback(async () => {
     setCatalogLoading(true);
     try {
-      const res = await fetchWithTimeout('/api/reviews/catalog', {
+      const res = await authFetch('/api/reviews/catalog', {
         cache: 'no-store',
-        credentials: 'include',
-        headers: user
-          ? { Authorization: `Bearer ${localStorage.getItem('apostles_token') || ''}` }
-          : undefined,
       });
       const data = await safeJson<any>(res, {});
       if (res.ok) {

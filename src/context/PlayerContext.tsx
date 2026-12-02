@@ -93,13 +93,80 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const nextTrackRef = useRef<() => void>(() => {});
   const currentTrackRef = useRef<Track | null>(null);
   const listenedSecondsRef = useRef<number>(0);
+  const pendingHeartbeatSecondsRef = useRef<number>(0);
+  const consecutiveTrackIdRef = useRef<string | null>(null);
+  const consecutiveTrackPlaysRef = useRef<number>(1);
+  const queueRef = useRef<Track[]>([]);
+  const albumSeqRef = useRef<{
+    albumId: string;
+    expectedIndex: number;
+    totalTracks: number;
+    valid: boolean;
+  } | null>(null);
   const lastTimeRef = useRef<number>(0);
   const durationRef = useRef<number>(0);
   const wantPlayRef = useRef<boolean>(false);
 
   useEffect(() => {
+    queueRef.current = queue;
+  }, [queue]);
+
+  useEffect(() => {
     durationRef.current = duration;
   }, [duration]);
+
+  const sendListeningHeartbeat = useCallback(
+    (forceAlbumCompleted = false, trackOverride?: Track | null) => {
+      if (!getStoredToken()) return;
+      const track = trackOverride || currentTrackRef.current;
+      if (!track?.id) return;
+      const sec = Math.floor(pendingHeartbeatSecondsRef.current);
+      if (sec < 10 && !forceAlbumCompleted) return;
+      const payloadSec = Math.min(70, Math.max(sec, forceAlbumCompleted ? 10 : 0));
+      if (payloadSec < 5) return;
+      pendingHeartbeatSecondsRef.current = Math.max(0, pendingHeartbeatSecondsRef.current - payloadSec);
+
+      authFetch('/api/listening/heartbeat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          track_id: track.id,
+          album_id: track.album_id || null,
+          seconds: payloadSec,
+          consecutive_repeats: consecutiveTrackPlaysRef.current,
+          album_completed: forceAlbumCompleted,
+        }),
+      })
+        .then((res) => (res.ok ? safeJson<any>(res, null) : null))
+        .then((data) => {
+          if (!data) return;
+          if (data.newly_unlocked_achievements?.length > 0) {
+            dispatchAchievementUnlocked(data.newly_unlocked_achievements);
+          }
+          if (typeof data.claimable_quests_count === 'number') {
+            window.dispatchEvent(
+              new CustomEvent('aod-quests-refresh', {
+                detail: { claimableCount: data.claimable_quests_count },
+              })
+            );
+          }
+        })
+        .catch(() => {});
+    },
+    []
+  );
+
+  // Lightweight 60-second heartbeat for clean active listening
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const audio = audioRef.current;
+      if (!audio || audio.paused || audio.ended || audio.muted || audio.volume <= 0) return;
+      if (pendingHeartbeatSecondsRef.current >= 15) {
+        sendListeningHeartbeat(false);
+      }
+    }, 60000);
+    return () => window.clearInterval(timer);
+  }, [sendListeningHeartbeat]);
 
   const reportTrackCompletion = useCallback((track: Track | null, durationSec: number) => {
     if (!track?.id || !getStoredToken()) return;
@@ -142,8 +209,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setProgress(nextTime);
       syncDurationFromAudio();
       const delta = nextTime - lastTimeRef.current;
-      if (!audio.paused && delta > 0 && delta < 2.5) {
+      // Anti-AFK: count clean seconds ONLY when unpaused, not ended, unmuted, volume > 0, and playback genuinely advances
+      if (!audio.paused && !audio.ended && !audio.muted && audio.volume > 0 && delta > 0 && delta < 2.5) {
         listenedSecondsRef.current += delta;
+        pendingHeartbeatSecondsRef.current += delta;
       }
       lastTimeRef.current = nextTime;
     };
@@ -181,7 +250,32 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const dur = Number.isFinite(audio.duration) && audio.duration > 0
         ? audio.duration
         : finished?.duration_seconds || durationRef.current || 0;
+      const heardRatio = dur > 0 ? listenedSecondsRef.current / dur : listenedSecondsRef.current >= 15 ? 1 : 0;
+
+      // Track full-album no-skip ritual completion
+      let completedFullAlbum = false;
+      const seq = albumSeqRef.current;
+      if (seq && seq.valid && finished?.album_id && finished.album_id === seq.albumId && heardRatio >= 0.75) {
+        const currentQ = queueRef.current;
+        const idx = currentQ.findIndex((t) => t.id === finished.id);
+        if (idx === seq.expectedIndex) {
+          if (idx + 1 >= seq.totalTracks && seq.totalTracks >= 3) {
+            completedFullAlbum = true;
+            albumSeqRef.current = null;
+          } else {
+            seq.expectedIndex = idx + 1;
+          }
+        } else {
+          seq.valid = false;
+        }
+      } else if (seq) {
+        seq.valid = false;
+      }
+
       reportTrackCompletion(finished, dur);
+      if (pendingHeartbeatSecondsRef.current >= 15 || completedFullAlbum) {
+        sendListeningHeartbeat(completedFullAlbum, finished);
+      }
       listenedSecondsRef.current = 0;
       lastTimeRef.current = 0;
       nextTrackRef.current();
@@ -218,7 +312,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         prefetchAudioRef.current = null;
       }
     };
-  }, [reportTrackCompletion]);
+  }, [reportTrackCompletion, sendListeningHeartbeat]);
 
   // Warm metadata for the next track in queue gently without competing with active stream
   useEffect(() => {
@@ -255,6 +349,13 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       proxyCleanupRef.current = null;
     }
 
+    if (consecutiveTrackIdRef.current === track.id) {
+      consecutiveTrackPlaysRef.current += 1;
+    } else {
+      consecutiveTrackIdRef.current = track.id;
+      consecutiveTrackPlaysRef.current = 1;
+    }
+
     currentTrackRef.current = track;
     listenedSecondsRef.current = 0;
     lastTimeRef.current = 0;
@@ -266,6 +367,23 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     if (newQueue && newQueue.length > 0) {
       setQueue(newQueue);
+      // Start full-album no-skip tracker when starting track 0 of an album queue (>= 3 tracks of the same album)
+      const firstAlbumId = track.album_id;
+      const isAlbumStart =
+        Boolean(firstAlbumId) &&
+        newQueue.length >= 3 &&
+        newQueue[0]?.id === track.id &&
+        newQueue.every((t) => t.album_id === firstAlbumId);
+      if (isAlbumStart && firstAlbumId) {
+        albumSeqRef.current = {
+          albumId: firstAlbumId,
+          expectedIndex: 0,
+          totalTracks: newQueue.length,
+          valid: true,
+        };
+      } else {
+        albumSeqRef.current = null;
+      }
     } else {
       setQueue((prev) => {
         if (!prev.some((t) => t.id === track.id)) {
@@ -348,6 +466,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     if (queue.length === 0 || !currentTrack) return;
 
     if (repeatMode === 'one' && audioRef.current) {
+      consecutiveTrackPlaysRef.current += 1;
+      albumSeqRef.current = null;
       wantPlayRef.current = true;
       audioRef.current.currentTime = 0;
       audioRef.current
@@ -405,7 +525,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         ? audioRef.current.duration
         : durationRef.current;
     const clamped = Math.max(0, Math.min(seconds, maxDur || seconds));
+    // Skipping ahead more than 5s breaks the strict no-skip full album ritual
+    if (clamped - audioRef.current.currentTime > 5 && albumSeqRef.current) {
+      albumSeqRef.current.valid = false;
+    }
     audioRef.current.currentTime = clamped;
+    lastTimeRef.current = clamped;
     setProgress(clamped);
   }, []);
 

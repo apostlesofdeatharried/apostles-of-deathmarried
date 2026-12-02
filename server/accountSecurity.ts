@@ -686,17 +686,59 @@ export interface AchievementDefinition {
   rarity: AchievementRarity;
   difficulty_tier: AchievementDifficultyTier;
   is_secret: 0 | 1;
+  is_archived?: 0 | 1;
   icon: string;
   xp_reward: number;
 }
 
+export const ARCHIVED_ACHIEVEMENT_SLUGS: ReadonlySet<string> = new Set([
+  'archive_initiate',
+  'first_listen',
+  'lyrics_reader',
+  'easy_first_reply',
+  'shadow_identity',
+  'first_blood',
+  'share_card_first',
+  'easy_avid_reader',
+]);
+
 /**
- * Single-source canonical catalog of all 52 achievements across 3 balanced difficulty tiers:
- * - Easy ('easy'): 10–25 XP (starter 'archive_initiate' stays 0 XP so newly registered accounts start at 0 XP;
- *   aligns with a single mini-game round 15–20 XP and shop common tier 100–250 XP)
- * - Medium ('medium'): 50–150 XP (aligns with 1–2 Rare or 1 Epic shop item 400–850 XP across several days)
- * - Hard ('hard'): 250–800 XP (long-term mastery & community contribution without flooding the XP economy)
- * All 35 legacy `id` and `slug` identifiers are preserved 1:1 so existing user unlocks stay intact.
+ * Strictly masks locked secret achievements before sending to the client.
+ * Never leaks real title, description, condition, icon, XP reward, or numeric progress.
+ */
+export function maskSecretAchievementForApi(ach: {
+  id?: string;
+  slug?: string;
+  category?: string;
+  rarity?: string;
+  difficulty_tier?: string;
+}): Record<string, unknown> {
+  return {
+    id: ach.id || '',
+    slug: ach.slug ? `locked_${ach.id || 'secret'}` : 'locked_secret',
+    title_ru: '???',
+    title_en: '???',
+    desc_ru: 'Секретное условие скрыто во тьме архива',
+    desc_en: 'Secret condition hidden in the dark archive',
+    condition_ru: '???',
+    condition_en: '???',
+    category: 'secret',
+    rarity: 'epic',
+    difficulty_tier: 'hard',
+    is_secret: true,
+    isSecret: true,
+    icon: 'lock',
+    xp_reward: 0,
+    is_unlocked: false,
+    unlocked_at: null,
+    progress: null,
+  };
+}
+
+/**
+ * Single-source canonical catalog of archive achievements across 3 balanced difficulty tiers.
+ * Stage 4 archives trivial one-click achievements (`is_archived: 1`) from new unlocks while
+ * preserving 100% of existing user_achievements rows, and adds long-term hard & secret milestones.
  */
 export const ACHIEVEMENT_CATALOG: readonly AchievementDefinition[] = [
   // =========================================================================
@@ -1542,6 +1584,270 @@ export const ACHIEVEMENT_CATALOG: readonly AchievementDefinition[] = [
     icon: 'crown',
     xp_reward: 800,
   },
+
+  // =========================================================================
+  // STAGE 4 LONG-TERM HARD ACHIEVEMENTS (Listening, Streaks, Critic, Games, Quests)
+  // =========================================================================
+  {
+    id: 'ach_listen_5h',
+    slug: 'listen_5h',
+    title_ru: 'Пять часов в эфире',
+    title_en: 'Five Hours in the Dark',
+    desc_ru: 'Наслушайте 5 часов чистого времени в плеере архива',
+    desc_en: 'Accumulate 5 hours of clean listening time in the archive player',
+    condition_ru: '5 часов чистого прослушивания',
+    condition_en: '5 hours of clean listening',
+    category: 'music',
+    rarity: 'epic',
+    difficulty_tier: 'hard',
+    is_secret: 0,
+    icon: 'headphones',
+    xp_reward: 280,
+  },
+  {
+    id: 'ach_listen_25h',
+    slug: 'listen_25h',
+    title_ru: 'Хранитель винила',
+    title_en: 'Vinyl Sentinel',
+    desc_ru: 'Наслушайте 25 часов чистого времени в плеере архива',
+    desc_en: 'Accumulate 25 hours of clean listening time in the archive player',
+    condition_ru: '25 часов чистого прослушивания',
+    condition_en: '25 hours of clean listening',
+    category: 'music',
+    rarity: 'legendary',
+    difficulty_tier: 'hard',
+    is_secret: 0,
+    icon: 'disc',
+    xp_reward: 500,
+  },
+  {
+    id: 'ach_listen_100h',
+    slug: 'listen_100h',
+    title_ru: 'Вечный резонанс',
+    title_en: 'Eternal Resonance',
+    desc_ru: 'Наслушайте 100 часов чистого времени в дискографии deathmarried',
+    desc_en: 'Accumulate 100 hours of clean listening in the deathmarried archive',
+    condition_ru: '100 часов чистого прослушивания',
+    condition_en: '100 hours of clean listening',
+    category: 'music',
+    rarity: 'legendary',
+    difficulty_tier: 'hard',
+    is_secret: 0,
+    icon: 'crown',
+    xp_reward: 800,
+  },
+  {
+    id: 'ach_streak_14',
+    slug: 'streak_14',
+    title_ru: 'Две недели без сна',
+    title_en: 'Two Weeks Unbroken',
+    desc_ru: 'Поддерживайте ежедневную серию активности 14 дней подряд по МСК',
+    desc_en: 'Maintain a 14-day unbroken daily streak',
+    condition_ru: 'Серия 14 дней подряд',
+    condition_en: '14-day daily streak',
+    category: 'consistency',
+    rarity: 'epic',
+    difficulty_tier: 'hard',
+    is_secret: 0,
+    icon: 'flame',
+    xp_reward: 320,
+  },
+  {
+    id: 'ach_streak_60',
+    slug: 'streak_60',
+    title_ru: 'Обет шестидесяти ночей',
+    title_en: 'Sixty Nights Vow',
+    desc_ru: 'Сохраните серию ежедневной активности 60 дней подряд по МСК',
+    desc_en: 'Maintain an unbroken 60-day daily streak',
+    condition_ru: 'Серия 60 дней подряд',
+    condition_en: '60-day daily streak',
+    category: 'consistency',
+    rarity: 'legendary',
+    difficulty_tier: 'hard',
+    is_secret: 0,
+    icon: 'crown',
+    xp_reward: 800,
+  },
+  {
+    id: 'ach_critic_10_reviews',
+    slug: 'critic_10_reviews',
+    title_ru: 'Перо архива',
+    title_en: 'Archive Critic',
+    desc_ru: 'Опубликуйте 10 одобренных текстовых рецензий на релизы или треки',
+    desc_en: 'Publish 10 approved written reviews on releases or tracks',
+    condition_ru: '10 одобренных текстовых рецензий',
+    condition_en: '10 approved written reviews',
+    category: 'community',
+    rarity: 'epic',
+    difficulty_tier: 'hard',
+    is_secret: 0,
+    icon: 'feather',
+    xp_reward: 380,
+  },
+  {
+    id: 'ach_critic_25_reviews',
+    slug: 'critic_25_reviews',
+    title_ru: 'Магистр рецензий',
+    title_en: 'Grand Reviewer',
+    desc_ru: 'Опубликуйте 25 одобренных текстовых рецензий в архиве',
+    desc_en: 'Publish 25 approved written reviews in the archive',
+    condition_ru: '25 одобренных текстовых рецензий',
+    condition_en: '25 approved written reviews',
+    category: 'community',
+    rarity: 'legendary',
+    difficulty_tier: 'hard',
+    is_secret: 0,
+    icon: 'award',
+    xp_reward: 650,
+  },
+  {
+    id: 'ach_viral_review_15',
+    slug: 'viral_review_15',
+    title_ru: 'Слово, ставшее эхом',
+    title_en: 'Echoing Verdict',
+    desc_ru: 'Соберите 15+ реакций от других слушателей на одной вашей одобренной рецензии',
+    desc_en: 'Receive 15+ reactions from other listeners on a single approved review',
+    condition_ru: '15+ реакций на одной рецензии',
+    condition_en: '15+ reactions on one review',
+    category: 'community',
+    rarity: 'epic',
+    difficulty_tier: 'hard',
+    is_secret: 0,
+    icon: 'sparkles',
+    xp_reward: 400,
+  },
+  {
+    id: 'ach_win_streak_15',
+    slug: 'win_streak_15',
+    title_ru: 'Пятнадцать точных нот',
+    title_en: 'Fifteen Flawless Notes',
+    desc_ru: 'Одержите 15 побед подряд в играх архива без поражений',
+    desc_en: 'Win 15 consecutive archive games without a loss',
+    condition_ru: 'Серия из 15 побед подряд в играх',
+    condition_en: '15 consecutive game wins',
+    category: 'music',
+    rarity: 'legendary',
+    difficulty_tier: 'hard',
+    is_secret: 0,
+    icon: 'trophy',
+    xp_reward: 650,
+  },
+  {
+    id: 'ach_quests_daily_30',
+    slug: 'quests_daily_30',
+    title_ru: 'Тридцать обетов дня',
+    title_en: 'Thirty Daily Vows',
+    desc_ru: 'Выполните и заберите награду за 30 ежедневных заданий',
+    desc_en: 'Complete and claim 30 daily quests',
+    condition_ru: 'Выполнить 30 ежедневных заданий',
+    condition_en: 'Complete 30 daily quests',
+    category: 'consistency',
+    rarity: 'epic',
+    difficulty_tier: 'hard',
+    is_secret: 0,
+    icon: 'compass',
+    xp_reward: 360,
+  },
+  {
+    id: 'ach_quests_weekly_10',
+    slug: 'quests_weekly_10',
+    title_ru: 'Десять хроник недели',
+    title_en: 'Ten Weekly Chronicles',
+    desc_ru: 'Выполните и заберите награду за 10 сложных недельных заданий',
+    desc_en: 'Complete and claim 10 weekly quests',
+    condition_ru: 'Выполнить 10 недельных заданий',
+    condition_en: 'Complete 10 weekly quests',
+    category: 'consistency',
+    rarity: 'legendary',
+    difficulty_tier: 'hard',
+    is_secret: 0,
+    icon: 'shield',
+    xp_reward: 550,
+  },
+
+  // =========================================================================
+  // STAGE 4 GENUINELY SECRET ACHIEVEMENTS (deathmarried aesthetic)
+  // =========================================================================
+  {
+    id: 'ach_secret_witching_hour',
+    slug: 'secret_witching_hour',
+    title_ru: 'Час ведьм',
+    title_en: 'Witching Hour',
+    desc_ru: 'Вы слушали треки deathmarried в самый тёмный час — между 03:00 и 04:00 по МСК',
+    desc_en: 'Listen to deathmarried tracks during the darkest hour (03:00–04:00 MSK)',
+    condition_ru: 'Слушать треки в архиве с 03:00 до 04:00 по МСК',
+    condition_en: 'Listen to tracks between 03:00 and 04:00 MSK',
+    category: 'secret',
+    rarity: 'epic',
+    difficulty_tier: 'hard',
+    is_secret: 1,
+    icon: 'moon',
+    xp_reward: 300,
+  },
+  {
+    id: 'ach_secret_full_album_ritual',
+    slug: 'secret_full_album_ritual',
+    title_ru: 'Цельный ритуал',
+    title_en: 'Unbroken Ritual',
+    desc_ru: 'Вы прослушали целый альбом от первого до последнего трека подряд без пропусков',
+    desc_en: 'Listen to an entire album from track 1 to the final track without skipping',
+    condition_ru: 'Дослушать целый альбом подряд без пропусков',
+    condition_en: 'Listen to a full album sequentially without skips',
+    category: 'secret',
+    rarity: 'legendary',
+    difficulty_tier: 'hard',
+    is_secret: 1,
+    icon: 'disc',
+    xp_reward: 450,
+  },
+  {
+    id: 'ach_secret_absolute_ninety',
+    slug: 'secret_absolute_ninety',
+    title_ru: 'Абсолют 90/90',
+    title_en: 'Absolute 90/90',
+    desc_ru: 'Вы поставили идеальную оценку 90/90 и обосновали её в одобренной рецензии',
+    desc_en: 'Award a perfect 90/90 score in an approved written review',
+    condition_ru: 'Поставить ровно 90/90 в одобренной текстовой рецензии',
+    condition_en: 'Give 90/90 in an approved written review',
+    category: 'secret',
+    rarity: 'epic',
+    difficulty_tier: 'hard',
+    is_secret: 1,
+    icon: 'gem',
+    xp_reward: 300,
+  },
+  {
+    id: 'ach_secret_velvet_cipher',
+    slug: 'secret_velvet_cipher',
+    title_ru: 'Печать обсидиана',
+    title_en: 'Obsidian Seal',
+    desc_ru: 'Вы отыскали скрытую обсидиановую печать в подвале архива и пробудили её',
+    desc_en: 'Find and awaken the hidden obsidian seal in the archive footer',
+    condition_ru: 'Найти и 3 раза нажать на скрытую печать в футере архива',
+    condition_en: 'Find and click the hidden obsidian seal in the footer 3 times',
+    category: 'secret',
+    rarity: 'epic',
+    difficulty_tier: 'hard',
+    is_secret: 1,
+    icon: 'eye',
+    xp_reward: 260,
+  },
+  {
+    id: 'ach_secret_nocturnal_critic',
+    slug: 'secret_nocturnal_critic',
+    title_ru: 'Ночное перо',
+    title_en: 'Nocturnal Quill',
+    desc_ru: 'Вы написали рецензию глубокой ночью (00:00–05:00 МСК), и она прошла модерацию',
+    desc_en: 'Write a review between 00:00 and 05:00 MSK and have it approved',
+    condition_ru: 'Написать одобренную текстовую рецензию с 00:00 до 05:00 МСК',
+    condition_en: 'Write an approved review between 00:00 and 05:00 MSK',
+    category: 'secret',
+    rarity: 'epic',
+    difficulty_tier: 'hard',
+    is_secret: 1,
+    icon: 'feather',
+    xp_reward: 280,
+  },
 ] as const;
 
 export const META_ACHIEVEMENT_SLUGS = new Set(['meta_collector_20', 'meta_legend_35']);
@@ -1585,6 +1891,17 @@ export interface AchievementMetrics {
   reverseTrackWins?: number;
   speedTrackWins?: number;
   existingRegularUnlockedCount?: number;
+  // Stage 4 metrics
+  totalListenSeconds?: number;
+  approvedTextReviewsCount?: number;
+  maxReviewReactionsFromOthers?: number;
+  completedDailyQuestsCount?: number;
+  completedWeeklyQuestsCount?: number;
+  listenedWitchingHourMsk?: boolean;
+  completedFullAlbumNoSkip?: boolean;
+  hasApproved90Review?: boolean;
+  foundVelvetCipher?: boolean;
+  hasNocturnalApprovedReview?: boolean;
 }
 
 function getAllModeWinCounts(m: AchievementMetrics): [number, number, number, number, number] {
@@ -1606,16 +1923,15 @@ function getAudioGamesWon(m: AchievementMetrics): number {
 }
 
 /**
- * Pure server-authoritative achievement evaluator across all 52 easy, medium, hard & secret achievements.
- * Never depends on client-supplied unlock flags or mindless repeat farming.
+ * Pure server-authoritative achievement evaluator.
+ * Trivial archived achievements (`ARCHIVED_ACHIEVEMENT_SLUGS`) are never newly granted,
+ * while existing unlocked rows in `user_achievements` remain 100% preserved.
  */
 export function evaluateAchievementSlugs(m: AchievementMetrics): string[] {
   const regularSlugs: string[] = [];
-  const postsRead = Number(m.postsReadCount || 0);
   const promoRedeemed = Number(m.promoRedeemedCount || 0);
   const uniqueTracks = Number(m.uniqueTracksListened || 0);
   const lyricsOpened = Number(m.lyricsOpenedCount || 0);
-  const shareCards = Number(m.shareCardCount || 0);
   const distinctGamesPlayed = Number(m.distinctGamesPlayed || 0);
   const distinctGamesWon = Number(m.distinctGamesWon || 0);
   const totalGameWins = Number(m.totalGameWins || 0);
@@ -1630,19 +1946,17 @@ export function evaluateAchievementSlugs(m: AchievementMetrics): string[] {
   const modeWins = getAllModeWinCounts(m);
   const minWinsAll5 = Math.min(...modeWins);
 
-  // Easy Tier
-  if (m.isRegistered) regularSlugs.push('archive_initiate');
-  if (uniqueTracks >= 1) regularSlugs.push('first_listen');
-  if (lyricsOpened >= 1) regularSlugs.push('lyrics_reader');
-  if (m.commentsCount >= 1) regularSlugs.push('easy_first_reply');
-  if (m.hasCustomProfile) regularSlugs.push('shadow_identity');
-  if (m.gamesPlayed >= 1) regularSlugs.push('first_blood');
-  if (shareCards >= 1) regularSlugs.push('share_card_first');
+  const totalListenSeconds = Number(m.totalListenSeconds || 0);
+  const approvedTextReviews = Number(m.approvedTextReviewsCount || 0);
+  const maxReviewReactions = Number(m.maxReviewReactionsFromOthers || 0);
+  const completedDailyQuests = Number(m.completedDailyQuestsCount || 0);
+  const completedWeeklyQuests = Number(m.completedWeeklyQuestsCount || 0);
+
+  // Active Easy Tier (non-trivial)
   if (m.quizPlayed >= 1) regularSlugs.push('quiz_seeker');
   if (m.purchasesCount >= 1) regularSlugs.push('collector');
   if (m.guessTrackWins >= 1) regularSlugs.push('first_note');
   if (m.postsCount >= 1) regularSlugs.push('first_chronicle');
-  if (postsRead >= 1) regularSlugs.push('easy_avid_reader');
   if (promoRedeemed >= 1) regularSlugs.push('secret_first_code');
   if (distinctGamesPlayed >= 2) regularSlugs.push('track_duo');
   if (m.equippedItemsCount >= 3) regularSlugs.push('dressed_in_velvet');
@@ -1669,7 +1983,7 @@ export function evaluateAchievementSlugs(m: AchievementMetrics): string[] {
   if (m.totalXp >= 1000) regularSlugs.push('dark_apostle');
   if (distinctGamesWon >= 5) regularSlugs.push('all_games_winner');
 
-  // Hard Tier
+  // Hard Tier (Existing + Stage 4 Long-Term)
   if (approvedPosts >= 5 || m.commentsCount >= 20) regularSlugs.push('hard_community_reader');
   if (m.visitedMidnightMsk) regularSlugs.push('secret_midnight_visitor');
   if (m.guessTrackWins >= 15) regularSlugs.push('phantom_ear');
@@ -1686,6 +2000,26 @@ export function evaluateAchievementSlugs(m: AchievementMetrics): string[] {
   if (minWinsAll5 >= 3) regularSlugs.push('grand_champion');
   if (m.dailyStreak >= 30) regularSlugs.push('immortal_flame');
 
+  // Stage 4 Long-Term Hard
+  if (totalListenSeconds >= 5 * 3600) regularSlugs.push('listen_5h');
+  if (totalListenSeconds >= 25 * 3600) regularSlugs.push('listen_25h');
+  if (totalListenSeconds >= 100 * 3600) regularSlugs.push('listen_100h');
+  if (m.dailyStreak >= 14) regularSlugs.push('streak_14');
+  if (m.dailyStreak >= 60) regularSlugs.push('streak_60');
+  if (approvedTextReviews >= 10) regularSlugs.push('critic_10_reviews');
+  if (approvedTextReviews >= 25) regularSlugs.push('critic_25_reviews');
+  if (maxReviewReactions >= 15) regularSlugs.push('viral_review_15');
+  if (bestGameWinStreak >= 15) regularSlugs.push('win_streak_15');
+  if (completedDailyQuests >= 30) regularSlugs.push('quests_daily_30');
+  if (completedWeeklyQuests >= 10) regularSlugs.push('quests_weekly_10');
+
+  // Stage 4 Genuinely Secret Achievements
+  if (m.listenedWitchingHourMsk) regularSlugs.push('secret_witching_hour');
+  if (m.completedFullAlbumNoSkip) regularSlugs.push('secret_full_album_ritual');
+  if (m.hasApproved90Review) regularSlugs.push('secret_absolute_ninety');
+  if (m.foundVelvetCipher) regularSlugs.push('secret_velvet_cipher');
+  if (m.hasNocturnalApprovedReview) regularSlugs.push('secret_nocturnal_critic');
+
   // Meta Collector Achievements (second pass over unlocked non-meta count)
   const effectiveRegularCount = Math.max(
     regularSlugs.length,
@@ -1695,7 +2029,7 @@ export function evaluateAchievementSlugs(m: AchievementMetrics): string[] {
   if (effectiveRegularCount >= 20) slugs.push('meta_collector_20');
   if (effectiveRegularCount >= 35) slugs.push('meta_legend_35');
 
-  return slugs;
+  return slugs.filter((slug) => !ARCHIVED_ACHIEVEMENT_SLUGS.has(slug));
 }
 
 /**
@@ -1717,7 +2051,7 @@ export function getAchievementProgress(
   );
 
   switch (slug) {
-    // Easy
+    // Easy (including archived legacy for display if already unlocked)
     case 'archive_initiate':
       return clamp(m.isRegistered ? 1 : 0, 1);
     case 'first_listen':
@@ -1834,6 +2168,43 @@ export function getAchievementProgress(
       return clamp(m.dailyStreak, 30);
     case 'meta_legend_35':
       return clamp(effectiveRegularCount, 35);
+
+    // Stage 4 Long-Term Hard
+    case 'listen_5h':
+      return clamp(Math.floor(Number(m.totalListenSeconds || 0) / 60), 300);
+    case 'listen_25h':
+      return clamp(Math.floor(Number(m.totalListenSeconds || 0) / 60), 1500);
+    case 'listen_100h':
+      return clamp(Math.floor(Number(m.totalListenSeconds || 0) / 60), 6000);
+    case 'streak_14':
+      return clamp(m.dailyStreak, 14);
+    case 'streak_60':
+      return clamp(m.dailyStreak, 60);
+    case 'critic_10_reviews':
+      return clamp(Number(m.approvedTextReviewsCount || 0), 10);
+    case 'critic_25_reviews':
+      return clamp(Number(m.approvedTextReviewsCount || 0), 25);
+    case 'viral_review_15':
+      return clamp(Number(m.maxReviewReactionsFromOthers || 0), 15);
+    case 'win_streak_15':
+      return clamp(Number(m.bestGameWinStreak || 0), 15);
+    case 'quests_daily_30':
+      return clamp(Number(m.completedDailyQuestsCount || 0), 30);
+    case 'quests_weekly_10':
+      return clamp(Number(m.completedWeeklyQuestsCount || 0), 10);
+
+    // Stage 4 Secret
+    case 'secret_witching_hour':
+      return clamp(m.listenedWitchingHourMsk ? 1 : 0, 1);
+    case 'secret_full_album_ritual':
+      return clamp(m.completedFullAlbumNoSkip ? 1 : 0, 1);
+    case 'secret_absolute_ninety':
+      return clamp(m.hasApproved90Review ? 1 : 0, 1);
+    case 'secret_velvet_cipher':
+      return clamp(m.foundVelvetCipher ? 1 : 0, 1);
+    case 'secret_nocturnal_critic':
+      return clamp(m.hasNocturnalApprovedReview ? 1 : 0, 1);
+
     default:
       return clamp(isUnlocked ? 1 : 0, 1);
   }

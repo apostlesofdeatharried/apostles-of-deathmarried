@@ -10,17 +10,31 @@ export interface LevelProgress {
   progressPercent: number;
 }
 
+export const DAILY_GAME_XP_CAP = 140;
+export const DAILY_SOCIAL_XP_CAP = 25;
+export const DAILY_LISTEN_XP_CAP = 60;
+export const DAILY_LISTEN_MAX_SECONDS = 3600;
+export const LISTEN_XP_PER_10_MIN = 10;
+
+export function getCumulativeXpForLevel(level: number): number {
+  const safeLevel = Math.max(0, Math.floor(level));
+  if (safeLevel === 0) return 0;
+  if (safeLevel === 1) return 120;
+  if (safeLevel === 2) return 340;
+  if (safeLevel === 3) return 680;
+  return Math.floor(120 * Math.pow(safeLevel, 1.85));
+}
+
 export function calculateLevelFromXp(xp: number): LevelProgress {
   const safeXp = Math.max(0, Math.floor(xp));
-  // Smooth, balanced progression curve:
-  // Level 1 -> 2: 100 XP, Level 2 -> 3: 303 XP, Level 3 -> 4: 580 XP, Level 4 -> 5: 919 XP, etc.
-  // Formula: cumulative XP threshold for completing level L is floor(100 * L^1.6).
+  // Non-linear progression curve tuned for ~3-4 weeks of daily play to reach high tiers:
+  // Levels 1-3 feel snappy (120 / 340 / 680 XP); high levels scale steeply (120 * L^1.85).
   let level = 1;
   while (true) {
-    const nextThreshold = Math.floor(100 * Math.pow(level, 1.6));
+    const nextThreshold = getCumulativeXpForLevel(level);
     if (safeXp < nextThreshold) {
-      const prevThreshold = level === 1 ? 0 : Math.floor(100 * Math.pow(level - 1, 1.6));
-      const neededForNext = nextThreshold - prevThreshold;
+      const prevThreshold = getCumulativeXpForLevel(level - 1);
+      const neededForNext = Math.max(1, nextThreshold - prevThreshold);
       const progressInLevel = safeXp - prevThreshold;
       const progressPercent = Math.min(100, Math.max(0, Math.round((progressInLevel / neededForNext) * 100)));
       return {
@@ -42,15 +56,28 @@ export function calculateLevelFromXp(xp: number): LevelProgress {
   }
 }
 
+export function formatListeningTime(totalSeconds: number, lang: 'ru' | 'en' = 'ru'): string {
+  const safe = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+  const totalMinutes = Math.floor(safe / 60);
+  const hours = Math.floor(totalMinutes / 60);
+  const mins = totalMinutes % 60;
+  if (lang === 'en') {
+    if (hours > 0) return `${hours}h ${mins}m`;
+    return `${mins}m`;
+  }
+  if (hours > 0) return `${hours} ч ${mins} мин`;
+  return `${mins} мин`;
+}
+
 /**
  * Returns balanced XP per Daily Quiz question based on difficulty:
- * 1 (easy) = 10 XP, 2 (medium) = 15 XP, 3 (hard) = 25 XP.
+ * 1 (easy) = 4 XP, 2 (medium) = 5 XP, 3 (hard) = 6 XP (~20-25 XP per full 5-question session).
  */
 export function getQuizQuestionXp(difficulty?: number): number {
   const d = Math.round(Number(difficulty) || 2);
-  if (d <= 1) return 10;
-  if (d >= 3) return 25;
-  return 15;
+  if (d <= 1) return 4;
+  if (d >= 3) return 6;
+  return 5;
 }
 
 export function calculateQuizScoreByDifficulty(
@@ -85,7 +112,7 @@ export function calculateQuizScore(totalQuestions: number, correctAnswers: numbe
     return { baseScore: 0, speedBonus: 0, totalXp: 0 };
   }
   const safeCorrect = Math.min(totalQuestions, Math.max(0, Math.floor(correctAnswers)));
-  const baseScore = safeCorrect * 15;
+  const baseScore = safeCorrect * 5;
   return {
     baseScore,
     speedBonus: 0,
@@ -94,7 +121,7 @@ export function calculateQuizScore(totalQuestions: number, correctAnswers: numbe
 }
 
 /**
- * Balanced mini-game XP reward (Guess Track, future Lyrics / Reverse / Speed modes):
+ * Balanced mini-game XP reward (Guess Track, Lyrics / Reverse / Speed modes):
  * 15–20 XP for a successful round (15 base + up to 5 streak bonus), 5 XP for participation.
  */
 export function calculateMiniGameXp(isCorrect: boolean, currentStreak: number = 0): number {
@@ -572,6 +599,11 @@ const XP_SOURCE_LABELS_RU: Record<string, string> = {
   review_rating: 'Оценка релиза',
   review_text: 'Текстовая рецензия',
   review_support: 'Поддержка рецензии',
+  quest_daily: 'Ежедневное задание',
+  quest_daily_bonus: 'Бонус за все задания дня',
+  quest_weekly: 'Недельное задание',
+  listening_time: 'Прослушивание треков',
+  reaction_given: 'Реакция в сообществе',
   xp_rollback: 'Откат XP при удалении/отклонении',
   registration: 'Регистрация',
 };
@@ -601,6 +633,11 @@ const XP_SOURCE_LABELS_EN: Record<string, string> = {
   review_rating: 'Release Rating',
   review_text: 'Written Review',
   review_support: 'Review Appreciation',
+  quest_daily: 'Daily Quest',
+  quest_daily_bonus: 'All Daily Quests Bonus',
+  quest_weekly: 'Weekly Quest',
+  listening_time: 'Archive Listening',
+  reaction_given: 'Community Reaction',
   xp_rollback: 'XP Rollback (Deleted/Rejected)',
   registration: 'Registration',
 };

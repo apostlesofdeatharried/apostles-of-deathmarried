@@ -945,7 +945,7 @@ describe('SQLite additive migrations on legacy Stage 1–6 databases', () => {
       ensureSchemaAndMigrations(testDb);
 
       const totalAchs = (testDb.prepare('SELECT COUNT(*) as c FROM achievements').get() as { c: number }).c;
-      assert.equal(totalAchs, 52, 'All 52 achievements must be synced on legacy database');
+      assert.equal(totalAchs, 68, 'All 68 achievements must be synced on legacy database');
 
       const tierCounts = Object.fromEntries(
         (
@@ -955,7 +955,7 @@ describe('SQLite additive migrations on legacy Stage 1–6 databases', () => {
           }>
         ).map((r) => [r.difficulty_tier, r.c])
       );
-      assert.deepEqual(tierCounts, { easy: 16, medium: 19, hard: 17 });
+      assert.deepEqual(tierCounts, { easy: 16, medium: 19, hard: 33 });
 
       // Legacy user_achievements and XP must remain 100% preserved
       const unlockedIds = (

@@ -12,6 +12,7 @@ import {
 } from '../utils/logic.js';
 import { getScoreVisualStyle } from '../utils/reviewTheme.js';
 import { ProxiedImage } from './ProxiedMedia.js';
+import { dispatchAchievementUnlocked } from './AchievementToast.js';
 import {
   X,
   Search,
@@ -273,6 +274,10 @@ export const ReviewEditorModal: React.FC<ReviewEditorModalProps> = ({
         setError(data?.error || (lang === 'ru' ? 'Не удалось сохранить оценку.' : 'Failed to save review.'));
         return;
       }
+      if (Array.isArray(data?.newly_unlocked_achievements) && data.newly_unlocked_achievements.length > 0) {
+        dispatchAchievementUnlocked(data.newly_unlocked_achievements);
+      }
+      window.dispatchEvent(new CustomEvent('aod-quests-refresh'));
       refresh();
       onSaved?.({
         status: data.status || 'approved',
