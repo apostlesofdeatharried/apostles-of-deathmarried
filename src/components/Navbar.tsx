@@ -296,7 +296,18 @@ export const Navbar: React.FC<NavbarProps> = ({ currentTab, onSelectTab }) => {
                         {renderEquippedTitle(user.equipped_title, lang, true)}
                         {renderEquippedBadge(user.equipped_badge, lang, true)}
                         <span className="font-mono text-[10px] text-[#8e877e] tabular-nums">
-                          {user.xp} XP · {user.role_id}
+                          {user.xp} XP ·{' '}
+                          {user.role_id === 'admin'
+                            ? lang === 'ru'
+                              ? 'Администратор'
+                              : 'Admin'
+                            : user.role_id === 'moderator'
+                              ? lang === 'ru'
+                                ? 'Модератор'
+                                : 'Moderator'
+                              : lang === 'ru'
+                                ? 'Участник'
+                                : 'Member'}
                         </span>
                       </div>
                     </div>

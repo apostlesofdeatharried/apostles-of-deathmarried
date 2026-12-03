@@ -93,10 +93,12 @@ export const Footer: React.FC = () => {
         <div data-nosnippet="" className="space-y-2 text-center md:text-left max-w-4xl">
           <div className="flex items-center justify-center md:justify-start gap-1.5 text-[11px] text-[#a84450] tracking-wider uppercase">
             <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
-            <span>DISCLAIMER & DMCA</span>
+            <span>{lang === 'ru' ? 'Правовая информация и DMCA' : 'Disclaimer & DMCA'}</span>
           </div>
           <p className="text-xs leading-relaxed text-[#827a74]">
-            {t('disclaimer')} DMCA notices & copyright requests: deathmarriedthoughts@gmail.com.
+            {t('disclaimer')}{' '}
+            {lang === 'ru' ? 'Обращения по авторским правам и DMCA:' : 'DMCA notices & copyright requests:'}{' '}
+            deathmarriedthoughts@gmail.com.
           </p>
         </div>
 

@@ -24,12 +24,18 @@
     font-family: 'Manrope', system-ui, -apple-system, sans-serif;
   }
 
-  html,
+  html {
+    background-color: var(--color-bg-base);
+    overflow-x: clip;
+    touch-action: pan-y;
+  }
+
   body {
     background-color: var(--color-bg-base);
     color: var(--color-bone);
     font-family: 'Manrope', system-ui, -apple-system, sans-serif;
-    overflow-x: clip;
+    touch-action: pan-y;
+    -webkit-overflow-scrolling: touch;
   }
 
   @media (min-width: 1920px) {
@@ -487,7 +493,7 @@
     0 0 22px rgba(130, 28, 44, 0.14);
 }
 
-/* Smooth fast GPU compositor transitions (transform & opacity only) */
+/* Smooth fast GPU compositor transitions (transform & opacity only, cleared on completion) */
 @keyframes fadeIn {
   from {
     opacity: 0;
@@ -495,12 +501,12 @@
   }
   to {
     opacity: 1;
-    transform: translate3d(0, 0, 0);
+    transform: none;
   }
 }
 
 .animate-fadeIn {
-  animation: fadeIn 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: fadeIn 200ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 @keyframes aod-tab-enter-kf {
@@ -510,12 +516,12 @@
   }
   to {
     opacity: 1;
-    transform: translate3d(0, 0, 0);
+    transform: none;
   }
 }
 
 .aod-tab-enter {
-  animation: aod-tab-enter-kf 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: aod-tab-enter-kf 190ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 @keyframes aod-modal-panel-kf {
@@ -525,12 +531,12 @@
   }
   to {
     opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
+    transform: none;
   }
 }
 
 .aod-modal-panel {
-  animation: aod-modal-panel-kf 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: aod-modal-panel-kf 210ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 /* Epic Achievement Cinematic Keyframes (GPU transform & opacity only) */

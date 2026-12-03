@@ -45,10 +45,9 @@ const AlbumTrackRow = React.memo<{
   onRate: () => void;
   playLabel: string;
   streamLabel: string;
-  streamOnlyLabel: string;
   lyricsLabel: string;
   rateLabel: string;
-}>(({ track, index, isCurrent, onPlay, onViewLyrics, onRate, playLabel, streamLabel, streamOnlyLabel, lyricsLabel, rateLabel }) => {
+}>(({ track, index, isCurrent, onPlay, onViewLyrics, onRate, playLabel, streamLabel, lyricsLabel, rateLabel }) => {
   const hasAudio = track.has_local_audio || Boolean(track.audio_url && track.audio_url.trim().length > 0);
   const trRating = track.rating_summary;
   const trStyle = trRating && trRating.ratings_count > 0 ? getScoreVisualStyle(trRating.avg_score) : null;
@@ -88,11 +87,6 @@ const AlbumTrackRow = React.memo<{
             <span className={`text-sm font-medium truncate ${isCurrent ? 'text-white' : 'text-bone'}`}>
               {track.title}
             </span>
-            {!hasAudio && (
-              <span className="hidden sm:inline-block font-mono text-[9px] uppercase px-1.5 py-0.2 rounded border border-white/10 text-ash/60 shrink-0">
-                {streamOnlyLabel}
-              </span>
-            )}
           </div>
         </div>
       </div>
@@ -171,7 +165,7 @@ export const StreamingBadges: React.FC<{ links?: StreamingLinks; compact?: boole
   return (
     <div className="space-y-2 pt-2">
       <div className="font-mono text-[10px] uppercase tracking-widest text-ash/60">
-        {titleLabel || 'STREAMING PLATFORMS'}
+        {titleLabel || 'Стриминговые платформы'}
       </div>
       <div className="flex flex-wrap items-center gap-2">
         {platforms.map((p) => (
@@ -636,7 +630,15 @@ export const ArchiveView: React.FC = () => {
             />
             <div className="flex-1 text-center md:text-left space-y-4">
               <div className="flex items-center justify-center md:justify-start gap-2 text-[10px] font-mono tracking-[0.2em] text-ash/70 uppercase">
-                <span>{selectedAlbum.format_type === 'ep' ? 'EP' : 'STUDIO ALBUM'}</span>
+                <span>
+                  {lang === 'ru'
+                    ? selectedAlbum.format_type === 'ep'
+                      ? 'Мини-альбом'
+                      : 'Альбом'
+                    : selectedAlbum.format_type === 'ep'
+                      ? 'EP'
+                      : 'Album'}
+                </span>
                 <span>·</span>
                 <span>{selectedAlbum.release_date || selectedAlbum.release_year}</span>
               </div>
@@ -771,7 +773,6 @@ export const ArchiveView: React.FC = () => {
                     }
                     playLabel={t('playTrack')}
                     streamLabel={t('streamTrack')}
-                    streamOnlyLabel={t('playerStreamOnly')}
                     lyricsLabel={t('viewLyrics')}
                     rateLabel={lang === 'ru' ? 'Оценить' : 'Rate'}
                   />
@@ -895,7 +896,7 @@ export const ArchiveView: React.FC = () => {
                       <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-transparent to-transparent opacity-60 pointer-events-none" />
                       <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between gap-2">
                         <span className="font-mono text-[10px] tracking-wider text-bone bg-black/80 px-2 py-0.5 rounded border border-white/[0.1] min-w-0 truncate">
-                          LP · {album.release_date || album.release_year}
+                          {album.release_date || album.release_year}
                         </span>
                         <button
                           onClick={(e) => {
@@ -987,7 +988,7 @@ export const ArchiveView: React.FC = () => {
                       <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-transparent to-transparent opacity-60 pointer-events-none" />
                       <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between gap-2">
                         <span className="font-mono text-[10px] tracking-wider text-bone bg-black/80 px-2 py-0.5 rounded border border-white/[0.1] min-w-0 truncate">
-                          EP · {ep.release_year}
+                          {ep.release_date || ep.release_year}
                         </span>
                         <button
                           onClick={(e) => {
@@ -1082,7 +1083,7 @@ export const ArchiveView: React.FC = () => {
                         <div className="min-w-0 flex-1 space-y-0.5">
                           <div className="flex items-center justify-between">
                             <span className="font-mono text-[9px] uppercase tracking-wider text-ash/70">
-                              SINGLE · {single.release_year}
+                              {single.release_date || single.release_year}
                             </span>
                             {hasAudio && (
                               <button
@@ -1177,7 +1178,7 @@ export const ArchiveView: React.FC = () => {
 
               <div className="space-y-1 pt-2">
                 <span className="font-mono text-[9px] uppercase tracking-[0.25em] text-ash/70">
-                  deathmarried · SINGLE · {selectedSingle.release_date || selectedSingle.release_year}
+                  deathmarried · {selectedSingle.release_date || selectedSingle.release_year}
                 </span>
                 <h3 className="font-title text-2xl sm:text-3xl text-ivory font-light uppercase tracking-wider">
                   {selectedSingle.title}

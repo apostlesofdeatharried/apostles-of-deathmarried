@@ -83,11 +83,6 @@ export const CoverArt: React.FC<CoverArtProps> = React.memo(({
           className="w-full h-full object-cover select-none transition-transform duration-700 hover:scale-105"
         />
         <div className="absolute inset-0 ring-1 ring-inset ring-white/10 pointer-events-none" />
-        {format && !hideBottomMeta && (
-          <span className="absolute bottom-2 right-2 px-1.5 py-0.5 rounded bg-black/70 border border-white/15 text-[10px] tracking-wider text-[#ded8ce] uppercase pointer-events-none backdrop-blur-xs font-sans">
-            {format}
-          </span>
-        )}
       </div>
     );
   }
@@ -113,11 +108,6 @@ export const CoverArt: React.FC<CoverArtProps> = React.memo(({
         <span className="font-sans text-[10px] tracking-[0.2em] uppercase text-ash/80 font-medium">
           deathmarried
         </span>
-        {format && (
-          <span className="font-sans text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded border border-white/10 bg-black/50 text-ash/90">
-            {format}
-          </span>
-        )}
       </div>
 
       {/* Center Release Title in Cormorant Garamond */}

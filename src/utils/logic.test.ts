@@ -150,6 +150,7 @@ test('formatDuration formats seconds to MM:SS correctly', () => {
 test('parseRoute and buildPath handle all valid SPA routes and 404s', () => {
   assert.deepEqual(parseRoute('/'), { tab: 'home' });
   assert.deepEqual(parseRoute('/archive/'), { tab: 'archive' });
+  assert.deepEqual(parseRoute('/reviews'), { tab: 'reviews' });
   assert.deepEqual(parseRoute('/games'), { tab: 'games' });
   assert.deepEqual(parseRoute('/community'), { tab: 'community' });
   assert.deepEqual(parseRoute('/creations'), { tab: 'creations' });
@@ -161,6 +162,7 @@ test('parseRoute and buildPath handle all valid SPA routes and 404s', () => {
 
   assert.equal(buildPath('home'), '/');
   assert.equal(buildPath('archive'), '/archive');
+  assert.equal(buildPath('reviews'), '/reviews');
   assert.equal(buildPath('profile', 'sushkanov097'), '/profile/sushkanov097');
 });
 

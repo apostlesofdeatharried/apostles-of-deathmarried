@@ -34,7 +34,7 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigate }) => {
   }, []);
 
   return (
-    <div className="relative min-h-[calc(100vh-4rem)] flex flex-col justify-center items-center text-center px-3 sm:px-6 py-10 md:py-16 overflow-hidden select-none">
+    <div className="relative min-h-[calc(100vh-4rem)] w-full flex flex-col justify-center items-center text-center px-3 sm:px-6 py-10 md:py-16 overflow-x-clip select-none">
       {/* 1. LAYER: Gothic Black Lace & Tulle Fabric Texture Background */}
       <div
         className="absolute inset-0 bg-cover bg-center bg-no-repeat opacity-25 sm:opacity-30 mix-blend-screen pointer-events-none transition-opacity duration-1000"

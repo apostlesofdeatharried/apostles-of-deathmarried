@@ -263,7 +263,7 @@ export const ReleaseComments: React.FC<ReleaseCommentsProps> = ({
               Пока никто не прокомментировал этот релиз.
             </div>
           ) : (
-            <div className={`${compact ? 'max-h-56' : 'max-h-72'} overflow-y-auto pr-1 space-y-2.5`}>
+            <div className={`${compact ? 'max-h-56 overflow-y-auto overscroll-contain pr-1' : ''} space-y-2.5`}>
               {topLevel.map((cm) => {
                 const replies = repliesFor(cm.id);
                 const hidden = Boolean(cm.is_hidden);

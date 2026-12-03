@@ -1639,7 +1639,14 @@ export const AdminView: React.FC = () => {
                             {alb.title}
                           </div>
                           <div className="font-mono text-[11px] text-ash/80 mt-0.5">
-                            {alb.format_type === 'ep' ? 'EP' : 'ALBUM'} · {alb.release_year} · {alb.tracks?.length || 0} {lang === 'ru' ? 'треков' : 'tracks'}
+                            {lang === 'ru'
+                              ? alb.format_type === 'ep'
+                                ? 'Мини-альбом'
+                                : 'Альбом'
+                              : alb.format_type === 'ep'
+                                ? 'EP'
+                                : 'Album'}{' '}
+                            · {alb.release_year} · {alb.tracks?.length || 0} {lang === 'ru' ? 'треков' : 'tracks'}
                           </div>
                         </div>
                       </div>
@@ -1699,11 +1706,11 @@ export const AdminView: React.FC = () => {
                               {trk.audio_url ? (
                                 <span className="font-mono text-[9px] px-1.5 py-0.2 bg-green-950/70 text-green-300 border border-green-700/60 rounded shrink-0 flex items-center gap-1">
                                   <Volume2 className="w-2.5 h-2.5" />
-                                  <span>MP3/WAV</span>
+                                  <span>{lang === 'ru' ? 'Аудио' : 'Audio'}</span>
                                 </span>
                               ) : (
                                 <span className="font-mono text-[9px] px-1.5 py-0.2 bg-yellow-950/40 text-yellow-400/80 border border-yellow-700/40 rounded shrink-0">
-                                  no audio
+                                  {lang === 'ru' ? 'Без аудио' : 'No audio'}
                                 </span>
                               )}
                             </div>
@@ -2306,11 +2313,11 @@ export const AdminView: React.FC = () => {
                         {sng.title}
                       </div>
                       <div className="font-mono text-[10px] text-ash/80 flex items-center gap-2 mt-0.5">
-                        <span>SINGLE · {sng.release_year}</span>
+                        <span>{lang === 'ru' ? 'Сингл' : 'Single'} · {sng.release_year}</span>
                         <span>· {formatDuration(sng.duration_seconds)}</span>
                         {sng.audio_url && (
                           <span className="px-1.5 py-0.2 bg-green-950/70 text-green-300 border border-green-800 rounded text-[9px]">
-                            MP3/WAV
+                            {lang === 'ru' ? 'Аудио' : 'Audio'}
                           </span>
                         )}
                       </div>

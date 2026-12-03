@@ -48,6 +48,17 @@ const TAB_TITLES: Record<AppTab, string> = {
   admin: 'Админ-панель — apostles of deathmarried',
 };
 
+const TAB_DESCRIPTIONS: Record<AppTab, string> = {
+  home: 'фан-сообщество для слушателей deathmarried. первый в россии.',
+  archive: 'Полная дискография deathmarried: альбомы, мини-альбомы, синглы, тексты песен и аудиоархив.',
+  reviews: 'Оценки и рецензии слушателей deathmarried по 90-балльной шкале: рейтинг альбомов, синглов и треков.',
+  games: 'Музыкальные испытания и викторины по дискографии deathmarried: угадай трек, тексты и таблица лидеров.',
+  community: 'Форум и новости фан-сообщества apostles of deathmarried: обсуждения релизов и саунд-дизайна.',
+  creations: 'Галерея творчества слушателей deathmarried: артворки, каверы, видеомонтаж и биты.',
+  profile: 'Профиль участника фан-сообщества apostles of deathmarried: достижения, коллекция и история оценок.',
+  admin: 'Панель управления архивом apostles of deathmarried.',
+};
+
 function MainApp() {
   const { t } = useI18n();
   const { user, loading: authLoading, refresh } = useAuth();
@@ -104,24 +115,35 @@ function MainApp() {
   const showNotFound = Boolean(route.notFound || isUnauthorizedAdminRoute);
 
   useEffect(() => {
+    const activeTab: AppTab = route.tab === 'admin' && !isAdminOrMod ? 'home' : route.tab;
     const nextTitle = showNotFound
       ? `404 — apostles of deathmarried`
       : route.profileNickname
         ? `${route.profileNickname} — apostles of deathmarried`
-        : route.tab === 'admin' && !isAdminOrMod
-          ? TAB_TITLES.home
-          : TAB_TITLES[route.tab];
+        : TAB_TITLES[activeTab];
+    const nextDescription = showNotFound
+      ? TAB_DESCRIPTIONS.home
+      : route.profileNickname
+        ? `Профиль ${route.profileNickname} в фан-сообществе apostles of deathmarried.`
+        : TAB_DESCRIPTIONS[activeTab];
+
     document.title = nextTitle;
 
     const canonicalUrl = `https://apostlesofdeathmarried.ru${showNotFound ? '/' : buildPath(route.tab, route.profileNickname)}`;
     const canonicalEl = document.querySelector('link[rel="canonical"]');
     if (canonicalEl) canonicalEl.setAttribute('href', canonicalUrl);
+    const metaDescEl = document.querySelector('meta[name="description"]');
+    if (metaDescEl) metaDescEl.setAttribute('content', nextDescription);
     const ogUrlEl = document.querySelector('meta[property="og:url"]');
     if (ogUrlEl) ogUrlEl.setAttribute('content', canonicalUrl);
     const ogTitleEl = document.querySelector('meta[property="og:title"]');
     if (ogTitleEl) ogTitleEl.setAttribute('content', nextTitle);
+    const ogDescEl = document.querySelector('meta[property="og:description"]');
+    if (ogDescEl) ogDescEl.setAttribute('content', nextDescription);
     const twitterTitleEl = document.querySelector('meta[name="twitter:title"]');
     if (twitterTitleEl) twitterTitleEl.setAttribute('content', nextTitle);
+    const twitterDescEl = document.querySelector('meta[name="twitter:description"]');
+    if (twitterDescEl) twitterDescEl.setAttribute('content', nextDescription);
   }, [route, showNotFound, isAdminOrMod]);
 
   useEffect(() => {
@@ -233,7 +255,7 @@ function MainApp() {
   };
 
   return (
-    <div className="min-h-dvh bg-[#060608] text-[#ded9d2] flex flex-col font-sans selection:bg-[#4d161f] selection:text-[#f7f4ee] relative overflow-x-clip">
+    <div className="min-h-dvh w-full bg-[#060608] text-[#ded9d2] flex flex-col font-sans selection:bg-[#4d161f] selection:text-[#f7f4ee] relative">
       {/* Global Deep Obsidian & Wine-Crimson Atmospheric Layer + Ultra-Light Film Grain */}
       <div
         aria-hidden="true"
@@ -251,7 +273,7 @@ function MainApp() {
       <Navbar currentTab={showNotFound ? '' : route.tab} onSelectTab={(tab) => navigate(tab)} />
 
       {/* Active Tab View or 404 */}
-      <main className={`relative z-10 flex-1 ${playerVisible ? 'pb-32 sm:pb-28' : 'pb-12 sm:pb-16'}`}>
+      <main className={`relative z-10 w-full flex-1 ${playerVisible ? 'pb-32 sm:pb-28' : 'pb-12 sm:pb-16'}`}>
         {showNotFound ? (
           <div className="max-w-2xl mx-auto px-6 py-28 text-center aod-tab-enter">
             <p className="text-[11px] font-ui uppercase tracking-[0.35em] text-[#8c857b] mb-3">404</p>

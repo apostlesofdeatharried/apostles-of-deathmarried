@@ -241,7 +241,8 @@ export const ReviewsView: React.FC = () => {
   };
 
   return (
-    <div className="max-w-6xl 2xl:max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 py-8 sm:py-12 space-y-8 sm:space-y-10">
+    <div className="w-full touch-pan-y">
+      <div className="max-w-6xl 2xl:max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 py-8 sm:py-12 space-y-8 sm:space-y-10">
       <ReviewEditorModal
         isOpen={editorOpen}
         onClose={() => setEditorOpen(false)}
@@ -866,6 +867,7 @@ export const ReviewsView: React.FC = () => {
           </div>
         )}
       </section>
+      </div>
     </div>
   );
 };
