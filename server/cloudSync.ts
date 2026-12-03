@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { waitUntil } from '@vercel/functions';
 import {
   serializeDatabase,
   replaceDatabaseWithBuffer,
@@ -800,6 +801,50 @@ export async function pushDatabaseBackupNow(): Promise<SyncPushResult> {
 
 export const uploadDatabaseToCloud = pushDatabaseBackupNow;
 
+let bgBackupPendingPromise: Promise<SyncPushResult> | null = null;
+let bgBackupResolvers: Array<(res: SyncPushResult) => void> = [];
+let bgBackupTimer: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * Schedules a non-blocking debounced cloud DB snapshot upload in the background.
+ * Rapid lightweight mutations (reactions, listening heartbeats, views) coalesce into
+ * a single S3 PutObject and register with Vercel `waitUntil` so serverless never drops writes.
+ */
+export function scheduleBackgroundCloudBackup(debounceMs = 150): Promise<SyncPushResult> {
+  if (!isCloudStorageConfigured()) {
+    return Promise.resolve({ ok: true });
+  }
+  if (!bgBackupPendingPromise) {
+    bgBackupPendingPromise = new Promise<SyncPushResult>((resolve) => {
+      bgBackupResolvers.push(resolve);
+    });
+    const flush = () => {
+      bgBackupTimer = null;
+      const resolvers = bgBackupResolvers;
+      bgBackupResolvers = [];
+      bgBackupPendingPromise = null;
+      pushDatabaseBackupNow()
+        .catch((err): SyncPushResult => {
+          const msg = err instanceof Error ? err.message : 'background backup error';
+          console.warn('[CloudSync] Background DB backup failed:', msg);
+          return { ok: false, error: msg };
+        })
+        .then((result) => {
+          for (const resolveFn of resolvers) resolveFn(result);
+        });
+    };
+    if (debounceMs <= 0) {
+      queueMicrotask(flush);
+    } else {
+      bgBackupTimer = setTimeout(flush, debounceMs);
+    }
+    try {
+      waitUntil(bgBackupPendingPromise);
+    } catch {}
+  }
+  return bgBackupPendingPromise;
+}
+
 /**
  * Uploads a media file (MP3, OGG, M4A, cover image, avatar, creation) to Yandex Object Storage
  * (`uploads/...`, public-read, immutable) or falls back to Supabase Storage (`media/...`).
@@ -1139,6 +1184,14 @@ export function _configureCloudSyncForTests(
   lastSyncCheckedAt = 0;
   lastCloudFreshCheckAt = 0;
   syncQueue = Promise.resolve();
+  if (bgBackupTimer) {
+    clearTimeout(bgBackupTimer);
+    bgBackupTimer = null;
+  }
+  const staleResolvers = bgBackupResolvers;
+  bgBackupResolvers = [];
+  bgBackupPendingPromise = null;
+  for (const r of staleResolvers) r({ ok: false, error: 'reset for test' });
   hooks = {
     fetchImpl: partial?.fetchImpl || fetch,
     serializeDb: partial?.serializeDb || serializeDatabase,

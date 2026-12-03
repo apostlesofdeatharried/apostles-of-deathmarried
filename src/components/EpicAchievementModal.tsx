@@ -3,6 +3,7 @@ import { Sparkles, X } from 'lucide-react';
 import { renderAchievementIcon } from '../utils/cosmetics.js';
 import { GothicCornerOrnaments, GothicSectionDivider } from './GothicOrnament.js';
 import type { UnlockedAchievementToastItem } from './AchievementToast.js';
+import { ModalPortal } from './ModalPortal.js';
 
 interface EpicAchievementModalProps {
   achievement: UnlockedAchievementToastItem | null;
@@ -205,34 +206,35 @@ export const EpicAchievementModal: React.FC<EpicAchievementModalProps> = ({
   const xpAmount = Number(achievement.xp_reward || 0);
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label={titleText}
-      onClick={onDismiss}
-      className="fixed inset-0 z-[260] flex items-center justify-center p-4 bg-[#040406]/84 backdrop-blur-md animate-fadeIn cursor-pointer select-none"
-    >
-      {/* Pure Canvas Ember Burst */}
-      <canvas
-        ref={canvasRef}
-        aria-hidden="true"
-        className="pointer-events-none fixed inset-0 w-full h-full"
-      />
-
-      {/* Crimson / Amethyst / Gold Flash Bloom */}
+    <ModalPortal>
       <div
-        aria-hidden="true"
-        className={`pointer-events-none fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-[min(92vw,560px)] h-[min(92vw,560px)] rounded-full blur-2xl aod-epic-flash ${auraClass}`}
-      />
-
-      {/* Dark Liquid-Glass Reliquary Card */}
-      <div
-        onClick={(e) => {
-          e.stopPropagation();
-          onDismiss();
-        }}
-        className={`relative w-full max-w-md rounded-xl aod-liquid-glass-modal border ${cardBorderClass} p-6 sm:p-8 text-center space-y-5 aod-modal-panel overflow-hidden cursor-pointer`}
+        role="dialog"
+        aria-modal="true"
+        aria-label={titleText}
+        onClick={onDismiss}
+        className="fixed inset-0 z-[10050] flex items-center justify-center p-4 bg-[#040406]/84 backdrop-blur-md overflow-y-auto overscroll-contain animate-fadeIn cursor-pointer select-none"
       >
+        {/* Pure Canvas Ember Burst */}
+        <canvas
+          ref={canvasRef}
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 w-full h-full"
+        />
+
+        {/* Crimson / Amethyst / Gold Flash Bloom */}
+        <div
+          aria-hidden="true"
+          className={`pointer-events-none fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-[min(92vw,560px)] h-[min(92vw,560px)] rounded-full blur-2xl aod-epic-flash ${auraClass}`}
+        />
+
+        {/* Dark Liquid-Glass Reliquary Card */}
+        <div
+          onClick={(e) => {
+            e.stopPropagation();
+            onDismiss();
+          }}
+          className={`relative my-auto w-full max-w-md rounded-xl aod-liquid-glass-modal border ${cardBorderClass} p-6 sm:p-8 text-center space-y-5 aod-modal-panel overflow-hidden cursor-pointer`}
+        >
         <GothicCornerOrnaments variant={variant} />
 
         {/* Close Icon */}
@@ -312,5 +314,6 @@ export const EpicAchievementModal: React.FC<EpicAchievementModalProps> = ({
         </div>
       </div>
     </div>
+    </ModalPortal>
   );
 };

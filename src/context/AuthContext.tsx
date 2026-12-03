@@ -63,6 +63,7 @@ interface AuthContextType {
   bindAdmin: () => Promise<{ success: boolean; error?: string }>;
   logout: () => Promise<void>;
   refresh: () => Promise<void>;
+  patchUser: (updater: Partial<UserProfile> | ((prev: UserProfile | null) => UserProfile | null)) => void;
   authModalOpen: boolean;
   authMode: 'login' | 'register';
   openAuth: (mode?: 'login' | 'register') => void;
@@ -78,6 +79,7 @@ const AuthContext = createContext<AuthContextType>({
   bindAdmin: async () => ({ success: false }),
   logout: async () => {},
   refresh: async () => {},
+  patchUser: () => {},
   authModalOpen: false,
   authMode: 'login',
   openAuth: () => {},
@@ -132,6 +134,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setUser(userData);
     }
   }, []);
+
+  const patchUser = useCallback(
+    (updater: Partial<UserProfile> | ((prev: UserProfile | null) => UserProfile | null)) => {
+      setUser((prev) => {
+        if (typeof updater === 'function') {
+          return updater(prev);
+        }
+        return prev ? { ...prev, ...updater } : prev;
+      });
+    },
+    []
+  );
 
   const login = useCallback(async (loginInput: string, password: string) => {
     try {
@@ -213,12 +227,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       bindAdmin,
       logout,
       refresh,
+      patchUser,
       authModalOpen,
       authMode,
       openAuth,
       closeAuth,
     }),
-    [user, loading, token, login, register, bindAdmin, logout, refresh, authModalOpen, authMode, openAuth, closeAuth]
+    [user, loading, token, login, register, bindAdmin, logout, refresh, patchUser, authModalOpen, authMode, openAuth, closeAuth]
   );
 
   return (

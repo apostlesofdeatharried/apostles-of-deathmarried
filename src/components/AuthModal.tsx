@@ -3,6 +3,7 @@ import { useAuth } from '../context/AuthContext.js';
 import { useI18n } from '../context/I18nContext.js';
 import { safeJson } from '../utils/logic.js';
 import { GothicCornerOrnaments } from './GothicOrnament.js';
+import { ModalPortal } from './ModalPortal.js';
 import {
   X,
   Lock,
@@ -292,13 +293,14 @@ export const AuthModal: React.FC = () => {
   };
 
   return (
-    <div
-      className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/85 backdrop-blur-md overflow-y-auto animate-fadeIn"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="auth-modal-title"
-    >
-      <div className="relative w-full max-w-md max-h-[92dvh] overflow-y-auto aod-liquid-glass-modal aod-modal-panel border border-white/[0.12] rounded-xl p-5 sm:p-8 my-auto">
+    <ModalPortal>
+      <div
+        className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/85 backdrop-blur-md overflow-y-auto overscroll-contain animate-fadeIn"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="auth-modal-title"
+      >
+        <div className="relative w-full max-w-md max-h-[92dvh] overflow-y-auto aod-liquid-glass-modal aod-modal-panel border border-white/[0.12] rounded-xl p-5 sm:p-8 my-auto">
         <GothicCornerOrnaments variant="crimson" className="opacity-70" />
         {/* Close button */}
         <button
@@ -773,5 +775,6 @@ export const AuthModal: React.FC = () => {
         )}
       </div>
     </div>
+    </ModalPortal>
   );
 };

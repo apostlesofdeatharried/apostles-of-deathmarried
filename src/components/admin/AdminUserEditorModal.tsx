@@ -26,6 +26,7 @@ import {
 } from '../../utils/logic.js';
 import { prepareAndUploadMedia } from '../../utils/mediaCompression.js';
 import { ProxiedImage } from '../ProxiedMedia.js';
+import { ModalPortal } from '../ModalPortal.js';
 import {
   formatHandle,
   RARITY_CONFIG,
@@ -459,25 +460,26 @@ export const AdminUserEditorModal: React.FC<Props> = ({
   const ownedCount = details.items.filter((i) => i.is_owned).length;
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      className="fixed inset-0 z-[110] flex items-center justify-center p-2 sm:p-4"
-    >
-      <motion.div
-        initial={{ opacity: 0 }}
-        animate={{ opacity: 1 }}
-        exit={{ opacity: 0 }}
-        onClick={onClose}
-        className="absolute inset-0 bg-black/85 backdrop-blur-sm"
-      />
-
-      <motion.div
-        initial={{ opacity: 0, scale: 0.96, y: 12 }}
-        animate={{ opacity: 1, scale: 1, y: 0 }}
-        exit={{ opacity: 0, scale: 0.96, y: 12 }}
-        className="relative w-full max-w-4xl max-h-[92dvh] bg-[#121016] border border-white/15 rounded-xl shadow-2xl flex flex-col overflow-hidden z-10"
+    <ModalPortal>
+      <div
+        role="dialog"
+        aria-modal="true"
+        className="fixed inset-0 z-[9999] flex items-center justify-center p-3 sm:p-4 overflow-y-auto overscroll-contain"
       >
+        <motion.div
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          onClick={onClose}
+          className="fixed inset-0 bg-black/85 backdrop-blur-sm"
+        />
+
+        <motion.div
+          initial={{ opacity: 0, scale: 0.96, y: 12 }}
+          animate={{ opacity: 1, scale: 1, y: 0 }}
+          exit={{ opacity: 0, scale: 0.96, y: 12 }}
+          className="relative my-auto w-full max-w-4xl max-h-[92dvh] bg-[#121016] border border-white/15 rounded-xl shadow-2xl flex flex-col overflow-hidden z-10"
+        >
         {/* Header */}
         <div className="p-4 sm:p-5 border-b border-white/[0.08] flex items-center justify-between gap-3 bg-[#16131c]">
           <div className="flex items-center gap-3 min-w-0">
@@ -1378,5 +1380,6 @@ export const AdminUserEditorModal: React.FC<Props> = ({
         </div>
       </motion.div>
     </div>
+    </ModalPortal>
   );
 };

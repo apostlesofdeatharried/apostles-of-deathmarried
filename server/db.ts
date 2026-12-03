@@ -1522,10 +1522,11 @@ export function ensureSchemaAndMigrations(targetDb: Database.Database = db) {
       .prepare('PRAGMA table_info(reactions)')
       .all() as Array<{ name: string }>;
     const hasEmojiCol = rxCols.some((c) => c.name === 'emoji');
+    const hasReactionTypeCol = rxCols.some((c) => c.name === 'reaction_type');
     const tableSql = String(rxTableMeta?.sql || '');
-    const hasMultiEmojiUnique = /UNIQUE\s*\(\s*user_id\s*,\s*target_type\s*,\s*target_id\s*,\s*emoji\s*\)/i.test(tableSql);
+    const hasSingleUserPerTargetUnique = /UNIQUE\s*\(\s*user_id\s*,\s*target_type\s*,\s*target_id\s*\)/i.test(tableSql);
 
-    if (rxCols.length > 0 && (!hasEmojiCol || !hasMultiEmojiUnique)) {
+    if (rxCols.length > 0 && (!hasEmojiCol || !hasSingleUserPerTargetUnique)) {
       const fkWasOn = Boolean(targetDb.pragma('foreign_keys', { simple: true }));
       if (fkWasOn) targetDb.pragma('foreign_keys = OFF');
       try {
@@ -1540,32 +1541,48 @@ export function ensureSchemaAndMigrations(targetDb: Database.Database = db) {
               emoji TEXT NOT NULL DEFAULT '🥀',
               reaction_type TEXT NOT NULL DEFAULT 'rose',
               created_at TEXT NOT NULL DEFAULT (datetime('now')),
-              UNIQUE(user_id, target_type, target_id, emoji)
+              UNIQUE(user_id, target_type, target_id)
             );
           `);
 
           const emojiSelectExpr = hasEmojiCol
-            ? `CASE
-                WHEN emoji IS NOT NULL AND trim(emoji) <> '' THEN emoji
-                WHEN reaction_type = 'skull' THEN '💀'
-                ELSE '🥀'
-              END`
+            ? hasReactionTypeCol
+              ? `CASE
+                  WHEN emoji IS NOT NULL AND trim(emoji) <> '' THEN emoji
+                  WHEN reaction_type = 'skull' THEN '💀'
+                  ELSE '🥀'
+                END`
+              : `COALESCE(NULLIF(trim(emoji), ''), '🥀')`
             : `CASE
                 WHEN reaction_type = 'skull' THEN '💀'
                 ELSE '🥀'
               END`;
 
+          const reactionTypeSelectExpr = hasReactionTypeCol
+            ? `COALESCE(NULLIF(CAST(reaction_type AS TEXT), ''), 'rose')`
+            : hasEmojiCol
+              ? `CASE WHEN emoji = '💀' THEN 'skull' ELSE 'rose' END`
+              : `'rose'`;
+
           targetDb.exec(`
             INSERT OR IGNORE INTO reactions_unified_tmp (id, user_id, target_type, target_id, emoji, reaction_type, created_at)
-            SELECT
-              COALESCE(NULLIF(CAST(id AS TEXT), ''), 'rx_' || lower(hex(randomblob(6)))),
-              user_id,
-              target_type,
-              target_id,
-              ${emojiSelectExpr},
-              COALESCE(NULLIF(CAST(reaction_type AS TEXT), ''), 'rose'),
-              COALESCE(NULLIF(CAST(created_at AS TEXT), ''), datetime('now'))
-            FROM reactions;
+            SELECT id, user_id, target_type, target_id, emoji, reaction_type, created_at
+            FROM (
+              SELECT
+                COALESCE(NULLIF(CAST(id AS TEXT), ''), 'rx_' || lower(hex(randomblob(6)))) as id,
+                user_id,
+                target_type,
+                target_id,
+                ${emojiSelectExpr} as emoji,
+                ${reactionTypeSelectExpr} as reaction_type,
+                COALESCE(NULLIF(CAST(created_at AS TEXT), ''), datetime('now')) as created_at,
+                ROW_NUMBER() OVER (
+                  PARTITION BY user_id, target_type, target_id
+                  ORDER BY datetime(COALESCE(NULLIF(CAST(created_at AS TEXT), ''), '1970-01-01')) DESC, rowid DESC
+                ) as rn
+              FROM reactions
+            )
+            WHERE rn = 1;
             DROP TABLE reactions;
             ALTER TABLE reactions_unified_tmp RENAME TO reactions;
           `);
@@ -1578,6 +1595,7 @@ export function ensureSchemaAndMigrations(targetDb: Database.Database = db) {
     targetDb.exec(`
       CREATE INDEX IF NOT EXISTS idx_reactions_target ON reactions(target_type, target_id);
       CREATE INDEX IF NOT EXISTS idx_reactions_user_target ON reactions(user_id, target_type, target_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_reactions_one_per_user ON reactions(user_id, target_type, target_id);
     `);
   } catch (err) {
     recordMigrationError('reactions:unified_emoji_upgrade', err);

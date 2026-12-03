@@ -4,6 +4,7 @@ import { useI18n } from '../context/I18nContext.js';
 import { safeJson } from '../utils/logic.js';
 import { CommunityRulesPayload } from '../types/index.js';
 import { ShieldAlert, X, Check } from 'lucide-react';
+import { ModalPortal } from './ModalPortal.js';
 
 const RULES_STORAGE_PREFIX = 'aod_accepted_rules_v1_';
 
@@ -142,19 +143,20 @@ export const RulesModal: React.FC<RulesModalProps> = ({
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label={lang === 'ru' ? 'Правила сообщества' : 'Community Rules'}
-      className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-black/82 backdrop-blur-sm animate-fadeIn"
-      onClick={() => {
-        if (!saving) onClose();
-      }}
-    >
+    <ModalPortal>
       <div
-        className="relative w-full max-w-md max-h-[85dvh] flex flex-col overflow-hidden rounded-xl aod-liquid-glass-modal aod-modal-panel shadow-2xl"
-        onClick={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-modal="true"
+        aria-label={lang === 'ru' ? 'Правила сообщества' : 'Community Rules'}
+        className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/82 backdrop-blur-sm overflow-y-auto overscroll-contain animate-fadeIn"
+        onClick={() => {
+          if (!saving) onClose();
+        }}
       >
+        <div
+          className="relative my-auto w-full max-w-md max-h-[85dvh] flex flex-col overflow-hidden rounded-xl aod-liquid-glass-modal aod-modal-panel shadow-2xl"
+          onClick={(e) => e.stopPropagation()}
+        >
         {/* 1. Fixed Header */}
         <div className="shrink-0 flex items-center justify-between gap-3 px-4 sm:px-5 py-3.5 border-b border-white/[0.08] bg-[#131218]/75">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -254,6 +256,7 @@ export const RulesModal: React.FC<RulesModalProps> = ({
         </div>
       </div>
     </div>
+    </ModalPortal>
   );
 };
 

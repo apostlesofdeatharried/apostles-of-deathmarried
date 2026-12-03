@@ -9,6 +9,7 @@ import { useAuth, authFetch } from '../context/AuthContext.js';
 import { safeJson } from '../utils/logic.js';
 import { dispatchAchievementUnlocked } from './AchievementToast.js';
 import { GothicCornerOrnaments } from './GothicOrnament.js';
+import { ModalPortal } from './ModalPortal.js';
 import {
   Download,
   Share2,
@@ -298,17 +299,18 @@ export const ShareCardModal: React.FC<ShareCardModalProps> = ({ isOpen, context,
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="Поделиться карточкой"
-      className="fixed inset-0 z-[120] flex items-center justify-center p-3 sm:p-4 bg-black/85 backdrop-blur-md animate-fadeIn"
-      onClick={onClose}
-    >
+    <ModalPortal>
       <div
-        className="relative w-full max-w-md max-h-[90dvh] rounded-xl aod-liquid-glass-modal aod-modal-panel shadow-2xl overflow-hidden flex flex-col"
-        onClick={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Поделиться карточкой"
+        className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/85 backdrop-blur-md overflow-y-auto overscroll-contain animate-fadeIn"
+        onClick={onClose}
       >
+        <div
+          className="relative my-auto w-full max-w-md max-h-[90dvh] rounded-xl aod-liquid-glass-modal aod-modal-panel shadow-2xl overflow-hidden flex flex-col"
+          onClick={(e) => e.stopPropagation()}
+        >
         <GothicCornerOrnaments variant="silver" />
         {/* Fixed Header */}
         <div className="shrink-0 flex items-center justify-between px-4 sm:px-5 py-3 border-b border-white/[0.08] bg-[#131218]/75">
@@ -460,5 +462,6 @@ export const ShareCardModal: React.FC<ShareCardModalProps> = ({ isOpen, context,
         </div>
       </div>
     </div>
+    </ModalPortal>
   );
 };

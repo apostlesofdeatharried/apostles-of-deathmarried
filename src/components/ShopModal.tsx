@@ -4,6 +4,7 @@ import { useI18n } from '../context/I18nContext.js';
 import { ShopItem, ShopCategory, ItemRarity } from '../types/index.js';
 import { dispatchAchievementUnlocked } from './AchievementToast.js';
 import { ProxiedImage } from './ProxiedMedia.js';
+import { ModalPortal } from './ModalPortal.js';
 import { safeJson } from '../utils/logic.js';
 import {
   RARITY_CONFIG,
@@ -31,7 +32,7 @@ type PinnedPreviewMap = Partial<Record<ShopCategory, { id: string; value: string
 type HoverPreviewMap = Partial<Record<ShopCategory, string>>;
 
 export const ShopModal: React.FC<ShopModalProps> = ({ isOpen, onClose }) => {
-  const { user, refresh, openAuth } = useAuth();
+  const { user, refresh, patchUser, openAuth } = useAuth();
   const { t, lang } = useI18n();
 
   const [items, setItems] = useState<ShopItem[]>([]);
@@ -149,7 +150,17 @@ export const ShopModal: React.FC<ShopModalProps> = ({ isOpen, onClose }) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ item_id: item.id }),
       });
-      const data = await safeJson<{ error?: string; newly_unlocked_achievements?: any[] }>(res, {});
+      const data = await safeJson<{
+        error?: string;
+        item_id?: string;
+        new_xp?: number;
+        xp?: number;
+        total_xp?: number;
+        level?: number;
+        profile?: any;
+        owned_item_ids?: string[];
+        newly_unlocked_achievements?: any[];
+      }>(res, {});
       if (!res.ok) {
         setErrorMsg(data.error || (lang === 'ru' ? 'Не удалось купить предмет.' : 'Failed to purchase item.'));
       } else {
@@ -157,12 +168,30 @@ export const ShopModal: React.FC<ShopModalProps> = ({ isOpen, onClose }) => {
         if (data.newly_unlocked_achievements?.length) {
           dispatchAchievementUnlocked(data.newly_unlocked_achievements);
         }
+        const ownedSet = new Set<string>(
+          Array.isArray(data.owned_item_ids) ? data.owned_item_ids : [item.id]
+        );
+        ownedSet.add(item.id);
+        setItems((prev) =>
+          prev.map((it) => (ownedSet.has(it.id) ? { ...it, is_owned: true } : it))
+        );
+        const nextXp = typeof data.new_xp === 'number' ? data.new_xp : typeof data.xp === 'number' ? data.xp : undefined;
+        patchUser((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            ...(nextXp !== undefined ? { xp: nextXp } : { xp: Math.max(0, prev.xp - item.cost_xp) }),
+            ...(typeof data.total_xp === 'number' ? { total_xp: data.total_xp } : {}),
+            ...(typeof data.level === 'number' ? { level: data.level } : {}),
+            ...(data.profile && typeof data.profile === 'object' ? data.profile : {}),
+          };
+        });
         setSuccessMsg(
           lang === 'ru'
             ? `Предмет «${item.name_ru}» добавлен в вашу коллекцию!`
             : `«${item.name_en}» added to your collection!`
         );
-        await Promise.all([refresh(), loadItems(true)]);
+        refresh().catch(() => {});
       }
     } catch (e: any) {
       setErrorMsg(e.message || 'Error occurred');
@@ -182,15 +211,32 @@ export const ShopModal: React.FC<ShopModalProps> = ({ isOpen, onClose }) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ item_id: item.id, equip: willEquip }),
       });
-      const data = await safeJson<{ error?: string; newly_unlocked_achievements?: any[] }>(res, {});
+      const data = await safeJson<{
+        error?: string;
+        is_equipped?: boolean;
+        equipped?: Record<string, string | null>;
+        newly_unlocked_achievements?: any[];
+      }>(res, {});
       if (!res.ok) {
         setErrorMsg(data.error || (lang === 'ru' ? 'Не удалось обновить оформление.' : 'Failed to update equipment.'));
       } else {
         if (data.newly_unlocked_achievements?.length) {
           dispatchAchievementUnlocked(data.newly_unlocked_achievements);
         }
+        const effectiveEquipped =
+          typeof data.is_equipped === 'boolean' ? data.is_equipped : willEquip;
+        setItems((prev) =>
+          prev.map((it) => {
+            if (it.category !== item.category) return it;
+            if (it.id === item.id) return { ...it, is_owned: true, is_equipped: effectiveEquipped };
+            return effectiveEquipped ? { ...it, is_equipped: false } : it;
+          })
+        );
+        if (data.equipped && typeof data.equipped === 'object') {
+          patchUser(data.equipped as any);
+        }
         setSuccessMsg(
-          willEquip
+          effectiveEquipped
             ? lang === 'ru'
               ? `Оформление «${item.name_ru}» применено к профилю`
               : `Equipped «${item.name_en}»`
@@ -204,7 +250,7 @@ export const ShopModal: React.FC<ShopModalProps> = ({ isOpen, onClose }) => {
           delete next[item.category];
           return next;
         });
-        await Promise.all([refresh(), loadItems(true)]);
+        refresh().catch(() => {});
       }
     } catch (e: any) {
       setErrorMsg(e.message || 'Error occurred');
@@ -228,13 +274,14 @@ export const ShopModal: React.FC<ShopModalProps> = ({ isOpen, onClose }) => {
   const themeStyle = getProfileThemeStyle(activeTheme);
 
   return (
-    <div
-      className="fixed inset-0 z-[110] flex items-center justify-center p-2.5 sm:p-4 bg-black/82 backdrop-blur-md animate-fadeIn"
-      role="dialog"
-      aria-modal="true"
-      aria-label={t('shopTitle')}
-    >
-      <div className="relative w-full max-w-5xl aod-liquid-glass-modal aod-modal-panel rounded-xl shadow-[0_24px_70px_rgba(0,0,0,0.92)] overflow-hidden flex flex-col max-h-[92dvh]">
+    <ModalPortal>
+      <div
+        className="fixed inset-0 z-[9999] flex items-center justify-center p-3 sm:p-4 bg-black/82 backdrop-blur-md overflow-y-auto overscroll-contain animate-fadeIn"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t('shopTitle')}
+      >
+        <div className="relative my-auto w-full max-w-5xl aod-liquid-glass-modal aod-modal-panel rounded-xl shadow-[0_24px_70px_rgba(0,0,0,0.92)] overflow-hidden flex flex-col max-h-[92dvh]">
         {/* Header Bar */}
         <div className="flex items-center justify-between px-5 sm:px-6 py-4 border-b border-white/[0.08] bg-[#111015]/80">
           <div className="flex items-center gap-3">
@@ -701,5 +748,6 @@ export const ShopModal: React.FC<ShopModalProps> = ({ isOpen, onClose }) => {
         </div>
       </div>
     </div>
+    </ModalPortal>
   );
 };

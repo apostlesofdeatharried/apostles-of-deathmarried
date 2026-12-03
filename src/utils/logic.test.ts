@@ -33,6 +33,19 @@ import {
   parseCustomShieldValue,
 } from './logic';
 import { prepareAndUploadMedia, DIRECT_S3_THRESHOLD_BYTES } from './mediaCompression';
+import {
+  extractUploadSubpathWithQuery,
+  toProxyMediaUrl,
+  toDirectMediaUrl,
+  resolvePreferredMediaUrl,
+  setMediaProxyPreferred,
+} from './mediaProxy';
+import Database from 'better-sqlite3';
+import { ensureSchemaAndMigrations } from '../../server/db';
+import {
+  scheduleBackgroundCloudBackup,
+  _configureCloudSyncForTests,
+} from '../../server/cloudSync';
 
 test('calculateLevelFromXp maps Stage 4 non-linear XP thresholds smoothly without multi-level jumps', () => {
   const lvl1 = calculateLevelFromXp(0);
@@ -553,6 +566,128 @@ test('prepareAndUploadMedia routes <=4MB directly to /api/upload and >4MB to pre
     globalThis.fetch = originalFetch;
   }
 });
+
+test('mediaProxy normalizes legacy Supabase URLs and encodes spaces/Cyrillic without double-encoding', () => {
+  assert.equal(
+    extractUploadSubpathWithQuery('https://xyz.supabase.co/storage/v1/object/public/apostles/media/YOU COULD BE PUMPKIN.jpg?v=2'),
+    'YOU%20COULD%20BE%20PUMPKIN.jpg?v=2'
+  );
+  assert.equal(
+    extractUploadSubpathWithQuery('/uploads/YOU%20COULD%20BE%20PUMPKIN.jpg'),
+    'YOU%20COULD%20BE%20PUMPKIN.jpg'
+  );
+  assert.equal(
+    extractUploadSubpathWithQuery('/uploads/обложка сатн.png'),
+    '%D0%BE%D0%B1%D0%BB%D0%BE%D0%B6%D0%BA%D0%B0%20%D1%81%D0%B0%D1%82%D0%BD.png'
+  );
+  assert.equal(
+    toProxyMediaUrl('https://storage.yandexcloud.net/my-bucket/uploads/athens%20cover.webp'),
+    '/api/media-proxy/athens%20cover.webp'
+  );
+  assert.equal(
+    toDirectMediaUrl('/api/media-proxy/satn%20cover.png'),
+    '/uploads/satn%20cover.png'
+  );
+  // In non-browser Node environment isMediaProxyPreferred() is false, yet legacy Supabase URLs normalize to /uploads/...
+  setMediaProxyPreferred(false);
+  assert.equal(
+    resolvePreferredMediaUrl('https://abc.supabase.co/storage/v1/object/public/bucket/media/sexisdeath.png'),
+    '/uploads/sexisdeath.png'
+  );
+  assert.equal(
+    resolvePreferredMediaUrl('/uploads/YOU COULD BE PUMPKIN.png'),
+    '/uploads/YOU%20COULD%20BE%20PUMPKIN.png'
+  );
+});
+
+test('ensureSchemaAndMigrations deduplicates legacy multi-reactions to the newest 1 reaction per user and enforces uniqueness', () => {
+  const memDb = new Database(':memory:');
+  try {
+    memDb.exec(`
+      CREATE TABLE users (id TEXT PRIMARY KEY, nickname TEXT);
+      CREATE TABLE profiles (user_id TEXT PRIMARY KEY, nickname TEXT);
+      CREATE TABLE albums (id TEXT PRIMARY KEY, title TEXT);
+      CREATE TABLE tracks (id TEXT PRIMARY KEY, title TEXT, album_id TEXT);
+      CREATE TABLE singles (id TEXT PRIMARY KEY, title TEXT);
+      CREATE TABLE reviews (id TEXT PRIMARY KEY);
+      CREATE TABLE reactions (
+        id TEXT PRIMARY KEY,
+        target_type TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        emoji TEXT NOT NULL,
+        created_at TEXT DEFAULT (datetime('now'))
+      );
+      INSERT INTO users (id, nickname) VALUES ('u1', 'alpha'), ('u2', 'beta');
+      INSERT INTO reactions (id, target_type, target_id, user_id, emoji, created_at) VALUES
+        ('r1', 'review', 'rev1', 'u1', 'heart', '2026-01-01 10:00:00'),
+        ('r2', 'review', 'rev1', 'u1', 'fire', '2026-01-02 10:00:00'),
+        ('r3', 'review', 'rev1', 'u2', 'skull', '2026-01-01 12:00:00');
+    `);
+
+    ensureSchemaAndMigrations(memDb);
+
+    const remaining = memDb
+      .prepare('SELECT id, user_id, emoji FROM reactions ORDER BY user_id ASC')
+      .all() as Array<{ id: string; user_id: string; emoji: string }>;
+    assert.deepEqual(remaining, [
+      { id: 'r2', user_id: 'u1', emoji: 'fire' },
+      { id: 'r3', user_id: 'u2', emoji: 'skull' },
+    ]);
+
+    assert.throws(() => {
+      memDb
+        .prepare(`INSERT INTO reactions (id, target_type, target_id, user_id, emoji) VALUES ('r4', 'review', 'rev1', 'u1', 'crown')`)
+        .run();
+    });
+  } finally {
+    memDb.close();
+  }
+});
+
+test('scheduleBackgroundCloudBackup coalesces bursts into one S3 PutObject call', async () => {
+  const prevEnv = {
+    S3_BUCKET: process.env.S3_BUCKET,
+    S3_ACCESS_KEY_ID: process.env.S3_ACCESS_KEY_ID,
+    S3_SECRET_ACCESS_KEY: process.env.S3_SECRET_ACCESS_KEY,
+  };
+  process.env.S3_BUCKET = 'test-bucket';
+  process.env.S3_ACCESS_KEY_ID = 'test-key';
+  process.env.S3_SECRET_ACCESS_KEY = 'test-secret';
+
+  let putCount = 0;
+  try {
+    _configureCloudSyncForTests({
+      serializeDb: () => Buffer.from('SQLite format 3\0test-payload-padded-over-100-bytes-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'),
+      s3SendImpl: async (cmd: any) => {
+        if (cmd?.constructor?.name === 'GetObjectCommand') {
+          const notFoundErr: any = new Error('NotFound');
+          notFoundErr.name = 'NoSuchKey';
+          notFoundErr.$metadata = { httpStatusCode: 404 };
+          throw notFoundErr;
+        }
+        if (cmd?.constructor?.name === 'PutObjectCommand') {
+          putCount += 1;
+          return { $metadata: { httpStatusCode: 200 }, ETag: '"etag-1"' };
+        }
+        return {};
+      },
+    });
+
+    scheduleBackgroundCloudBackup(25);
+    scheduleBackgroundCloudBackup(25);
+    scheduleBackgroundCloudBackup(25);
+
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(putCount, 1);
+  } finally {
+    _configureCloudSyncForTests();
+    process.env.S3_BUCKET = prevEnv.S3_BUCKET;
+    process.env.S3_ACCESS_KEY_ID = prevEnv.S3_ACCESS_KEY_ID;
+    process.env.S3_SECRET_ACCESS_KEY = prevEnv.S3_SECRET_ACCESS_KEY;
+  }
+});
+
 
 
 

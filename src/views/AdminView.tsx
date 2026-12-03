@@ -5,6 +5,7 @@ import { useI18n } from '../context/I18nContext.js';
 import { usePlayer } from '../context/PlayerContext.js';
 import { CoverArt } from '../components/CoverArt.js';
 import { ProxiedAudio, ProxiedImage, ProxiedVideo } from '../components/ProxiedMedia.js';
+import { ModalPortal } from '../components/ModalPortal.js';
 import { formatDuration, safeJson } from '../utils/logic.js';
 import { attachAudioProxyFallback, resolvePreferredMediaUrl } from '../utils/mediaProxy.js';
 import { prepareAndUploadMedia, AUDIO_ACCEPT_ATTR } from '../utils/mediaCompression.js';
@@ -123,6 +124,11 @@ export const AdminView: React.FC = () => {
   const [usersList, setUsersList] = useState<any[]>([]);
   const [albumsList, setAlbumsList] = useState<any[]>([]);
   const [singlesList, setSinglesList] = useState<any[]>([]);
+  const [coverHealth, setCoverHealth] = useState<{
+    configured: boolean;
+    albums: Record<string, 'ok' | 'missing' | 'empty' | 'external'>;
+    singles: Record<string, 'ok' | 'missing' | 'empty' | 'external'>;
+  } | null>(null);
   const [mediaFilesList, setMediaFilesList] = useState<any[]>([]);
   const [gameTracksList, setGameTracksList] = useState<any[]>([]);
   const [quizQuestionsList, setQuizQuestionsList] = useState<any[]>([]);
@@ -457,11 +463,12 @@ export const AdminView: React.FC = () => {
       }
 
       if (adminFlag) {
-        const [resStats, resUsers, resAlb, resSng, resAud, resGame, resQuiz, resLb] = await Promise.all([
+        const [resStats, resUsers, resAlb, resSng, resCoverHealth, resAud, resGame, resQuiz, resLb] = await Promise.all([
           authFetch('/api/admin/stats', noStoreInit),
           authFetch('/api/admin/users', noStoreInit),
           authFetch('/api/archive/albums', noStoreInit),
           authFetch('/api/archive/singles', noStoreInit),
+          authFetch('/api/admin/archive/cover-health', noStoreInit),
           authFetch('/api/admin/audio-files', noStoreInit),
           authFetch('/api/admin/game-tracks', noStoreInit),
           authFetch('/api/admin/quiz-questions', noStoreInit),
@@ -493,6 +500,16 @@ export const AdminView: React.FC = () => {
           });
         }
         if (resSng.ok) setSinglesList((await safeJson<any>(resSng, {})).singles || []);
+        if (resCoverHealth.ok) {
+          const chData = await safeJson<any>(resCoverHealth, null);
+          if (chData?.ok) {
+            setCoverHealth({
+              configured: Boolean(chData.configured),
+              albums: chData.albums || {},
+              singles: chData.singles || {},
+            });
+          }
+        }
         if (resAud.ok) setMediaFilesList((await safeJson<any>(resAud, {})).files || []);
         if (resGame.ok) setGameTracksList((await safeJson<any>(resGame, {})).tracks || []);
         if (resQuiz.ok) {
@@ -1638,15 +1655,42 @@ export const AdminView: React.FC = () => {
                           <div className="font-title text-lg text-ivory uppercase tracking-wider truncate">
                             {alb.title}
                           </div>
-                          <div className="font-mono text-[11px] text-ash/80 mt-0.5">
-                            {lang === 'ru'
-                              ? alb.format_type === 'ep'
-                                ? 'Мини-альбом'
-                                : 'Альбом'
-                              : alb.format_type === 'ep'
-                                ? 'EP'
-                                : 'Album'}{' '}
-                            · {alb.release_year} · {alb.tracks?.length || 0} {lang === 'ru' ? 'треков' : 'tracks'}
+                          <div className="font-mono text-[11px] text-ash/80 mt-0.5 flex flex-wrap items-center gap-2">
+                            <span>
+                              {lang === 'ru'
+                                ? alb.format_type === 'ep'
+                                  ? 'Мини-альбом'
+                                  : 'Альбом'
+                                : alb.format_type === 'ep'
+                                  ? 'EP'
+                                  : 'Album'}{' '}
+                              · {alb.release_year} · {alb.tracks?.length || 0} {lang === 'ru' ? 'треков' : 'tracks'}
+                            </span>
+                            {(coverHealth?.albums?.[alb.id] === 'missing' ||
+                              coverHealth?.albums?.[alb.id] === 'empty' ||
+                              !alb.cover_url) && (
+                              <span
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-red-950/75 text-red-300 border border-red-700/70 text-[9px] uppercase tracking-wider"
+                                title={
+                                  coverHealth?.albums?.[alb.id] === 'missing'
+                                    ? lang === 'ru'
+                                      ? 'Файл обложки не найден в хранилище S3 — загрузите обложку повторно'
+                                      : 'Cover file missing in S3 — please re-upload'
+                                    : lang === 'ru'
+                                      ? 'Обложка не прикреплена'
+                                      : 'Cover not attached'
+                                }
+                              >
+                                <AlertCircle className="w-2.5 h-2.5" />
+                                {coverHealth?.albums?.[alb.id] === 'missing'
+                                  ? lang === 'ru'
+                                    ? 'Обложка 404 (нужна перезагрузка)'
+                                    : 'Cover 404 (re-upload)'
+                                  : lang === 'ru'
+                                    ? 'Нет обложки'
+                                    : 'No cover'}
+                              </span>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -2312,12 +2356,37 @@ export const AdminView: React.FC = () => {
                       <div className="font-title text-lg text-ivory uppercase tracking-wider truncate">
                         {sng.title}
                       </div>
-                      <div className="font-mono text-[10px] text-ash/80 flex items-center gap-2 mt-0.5">
+                      <div className="font-mono text-[10px] text-ash/80 flex flex-wrap items-center gap-2 mt-0.5">
                         <span>{lang === 'ru' ? 'Сингл' : 'Single'} · {sng.release_year}</span>
                         <span>· {formatDuration(sng.duration_seconds)}</span>
                         {sng.audio_url && (
                           <span className="px-1.5 py-0.2 bg-green-950/70 text-green-300 border border-green-800 rounded text-[9px]">
                             {lang === 'ru' ? 'Аудио' : 'Audio'}
+                          </span>
+                        )}
+                        {(coverHealth?.singles?.[sng.id] === 'missing' ||
+                          coverHealth?.singles?.[sng.id] === 'empty' ||
+                          !sng.cover_url) && (
+                          <span
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-red-950/75 text-red-300 border border-red-700/70 text-[9px] uppercase tracking-wider"
+                            title={
+                              coverHealth?.singles?.[sng.id] === 'missing'
+                                ? lang === 'ru'
+                                  ? 'Файл обложки не найден в хранилище S3 — загрузите обложку повторно'
+                                  : 'Cover file missing in S3 — please re-upload'
+                                : lang === 'ru'
+                                  ? 'Обложка не прикреплена'
+                                  : 'Cover not attached'
+                            }
+                          >
+                            <AlertCircle className="w-2.5 h-2.5" />
+                            {coverHealth?.singles?.[sng.id] === 'missing'
+                              ? lang === 'ru'
+                                ? 'Обложка 404 (нужна перезагрузка)'
+                                : 'Cover 404 (re-upload)'
+                              : lang === 'ru'
+                                ? 'Нет обложки'
+                                : 'No cover'}
                           </span>
                         )}
                       </div>
@@ -4123,25 +4192,26 @@ export const AdminView: React.FC = () => {
       {/* ==================================================================== */}
       <AnimatePresence>
         {deleteModal && (
-          <div
-            role="dialog"
-            aria-modal="true"
-            className="fixed inset-0 z-[110] flex items-center justify-center p-4"
-          >
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              onClick={() => !isDeleting && setDeleteModal(null)}
-              className="absolute inset-0 bg-black/80 backdrop-blur-sm"
-            />
-
-            <motion.div
-              initial={{ opacity: 0, scale: 0.95, y: 10 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.95, y: 10 }}
-              className="relative w-full max-w-md max-h-[90dvh] overflow-y-auto bg-[#141217] border border-red-900/60 rounded-xl p-5 sm:p-6 shadow-2xl space-y-5 z-10"
+          <ModalPortal>
+            <div
+              role="dialog"
+              aria-modal="true"
+              className="fixed inset-0 z-[9999] flex items-center justify-center p-4 overflow-y-auto overscroll-contain"
             >
+              <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                onClick={() => !isDeleting && setDeleteModal(null)}
+                className="fixed inset-0 bg-black/80 backdrop-blur-sm"
+              />
+
+              <motion.div
+                initial={{ opacity: 0, scale: 0.95, y: 10 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={{ opacity: 0, scale: 0.95, y: 10 }}
+                className="relative my-auto w-full max-w-md max-h-[90dvh] overflow-y-auto bg-[#141217] border border-red-900/60 rounded-xl p-5 sm:p-6 shadow-2xl space-y-5 z-10"
+              >
               <div className="flex items-center gap-3">
                 <div className="w-10 h-10 rounded-full bg-red-950/60 border border-red-800 flex items-center justify-center text-red-400 shrink-0">
                   <Trash2 className="w-5 h-5" />
@@ -4201,8 +4271,9 @@ export const AdminView: React.FC = () => {
                   </span>
                 </button>
               </div>
-            </motion.div>
-          </div>
+              </motion.div>
+            </div>
+          </ModalPortal>
         )}
       </AnimatePresence>
 
@@ -4211,25 +4282,26 @@ export const AdminView: React.FC = () => {
       {/* ==================================================================== */}
       <AnimatePresence>
         {resetPassModal && (
-          <div
-            role="dialog"
-            aria-modal="true"
-            className="fixed inset-0 z-[110] flex items-center justify-center p-4"
-          >
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              onClick={() => !resettingPass && setResetPassModal(null)}
-              className="absolute inset-0 bg-black/80 backdrop-blur-sm"
-            />
-
-            <motion.div
-              initial={{ opacity: 0, scale: 0.95, y: 10 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.95, y: 10 }}
-              className="relative w-full max-w-md max-h-[90dvh] overflow-y-auto bg-[#141217] border border-amber-800/60 rounded-xl p-5 sm:p-6 shadow-2xl space-y-5 z-10"
+          <ModalPortal>
+            <div
+              role="dialog"
+              aria-modal="true"
+              className="fixed inset-0 z-[9999] flex items-center justify-center p-4 overflow-y-auto overscroll-contain"
             >
+              <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                onClick={() => !resettingPass && setResetPassModal(null)}
+                className="fixed inset-0 bg-black/80 backdrop-blur-sm"
+              />
+
+              <motion.div
+                initial={{ opacity: 0, scale: 0.95, y: 10 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={{ opacity: 0, scale: 0.95, y: 10 }}
+                className="relative my-auto w-full max-w-md max-h-[90dvh] overflow-y-auto bg-[#141217] border border-amber-800/60 rounded-xl p-5 sm:p-6 shadow-2xl space-y-5 z-10"
+              >
               <div className="flex items-start justify-between gap-3">
                 <div className="flex items-center gap-3">
                   <div className="w-10 h-10 rounded-full bg-amber-950/60 border border-amber-700/70 flex items-center justify-center text-amber-300 shrink-0">
@@ -4325,8 +4397,9 @@ export const AdminView: React.FC = () => {
                   </button>
                 </div>
               </form>
-            </motion.div>
-          </div>
+              </motion.div>
+            </div>
+          </ModalPortal>
         )}
       </AnimatePresence>
 

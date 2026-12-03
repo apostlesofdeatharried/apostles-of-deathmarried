@@ -102,7 +102,14 @@ export const ReactionBar: React.FC<ReactionBarProps> = ({
   const [summary, setSummary] = useState<ReactionSummary>(() => initialSummary || EMPTY_SUMMARY);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [poppingEmoji, setPoppingEmoji] = useState<string | null>(null);
-  const inflightRef = useRef<Set<string>>(new Set());
+  const requestSeqRef = useRef<number>(0);
+  const hasLocalMutationRef = useRef<boolean>(false);
+
+  // Reset local mutation flag when target or viewer changes
+  useEffect(() => {
+    hasLocalMutationRef.current = false;
+    requestSeqRef.current += 1;
+  }, [cacheKey, viewerKey]);
 
   // Keep synced when parent supplies updated initialSummary
   useEffect(() => {
@@ -116,6 +123,7 @@ export const ReactionBar: React.FC<ReactionBarProps> = ({
   useEffect(() => {
     if (initialSummary || !targetId) return;
     return enqueueReactionHydration(cacheKey, viewerKey, (hydrated) => {
+      if (hasLocalMutationRef.current) return;
       setSummary(hydrated);
     });
   }, [cacheKey, viewerKey, initialSummary, targetId]);
@@ -126,8 +134,9 @@ export const ReactionBar: React.FC<ReactionBarProps> = ({
       openAuth('login');
       return;
     }
-    if (inflightRef.current.has(emoji)) return;
-    inflightRef.current.add(emoji);
+
+    const seq = ++requestSeqRef.current;
+    hasLocalMutationRef.current = true;
 
     // Trigger crisp press pop animation
     setPoppingEmoji(emoji);
@@ -136,21 +145,26 @@ export const ReactionBar: React.FC<ReactionBarProps> = ({
     }, 200);
 
     const prevSummary = summary;
-    const isAlreadyActive = prevSummary.user_reactions.includes(emoji);
+    const prevUserReactions = Array.isArray(prevSummary.user_reactions) ? prevSummary.user_reactions : [];
+    const isSameActive = prevUserReactions.includes(emoji);
     const nextCounts = { ...prevSummary.counts };
-    const currentCount = Number(nextCounts[emoji] || 0);
 
-    if (isAlreadyActive) {
-      const decreased = Math.max(0, currentCount - 1);
-      if (decreased === 0) delete nextCounts[emoji];
-      else nextCounts[emoji] = decreased;
-    } else {
-      nextCounts[emoji] = currentCount + 1;
+    // Remove any previously active reaction(s) from this user (strict 1 reaction per target)
+    for (const activeEmoji of prevUserReactions) {
+      const dec = Math.max(0, Number(nextCounts[activeEmoji] || 0) - 1);
+      if (dec === 0) delete nextCounts[activeEmoji];
+      else nextCounts[activeEmoji] = dec;
     }
 
-    const nextUserReactions = isAlreadyActive
-      ? prevSummary.user_reactions.filter((r) => r !== emoji)
-      : [...prevSummary.user_reactions, emoji];
+    let nextUserReactions: string[];
+    if (isSameActive) {
+      // Clicking the active reaction turns it off
+      nextUserReactions = [];
+    } else {
+      // Clicking a different emoji switches to it
+      nextCounts[emoji] = Number(nextCounts[emoji] || 0) + 1;
+      nextUserReactions = [emoji];
+    }
 
     const nextTotal = Object.values(nextCounts).reduce((acc, v) => acc + Number(v || 0), 0);
     const optimistic: ReactionSummary = {
@@ -174,6 +188,9 @@ export const ReactionBar: React.FC<ReactionBarProps> = ({
         }),
       });
       const data = await safeJson<{ ok?: boolean; summary?: ReactionSummary }>(res, {});
+      // Never overwrite newer optimistic state with an older out-of-order response
+      if (seq !== requestSeqRef.current) return;
+
       if (res.ok && data?.summary) {
         setSummary(data.summary);
         summaryCache.set(cacheKey, { summary: data.summary, fetchedAt: Date.now(), viewerKey });
@@ -184,11 +201,10 @@ export const ReactionBar: React.FC<ReactionBarProps> = ({
         onChange?.(prevSummary);
       }
     } catch {
+      if (seq !== requestSeqRef.current) return;
       setSummary(prevSummary);
       summaryCache.set(cacheKey, { summary: prevSummary, fetchedAt: Date.now(), viewerKey });
       onChange?.(prevSummary);
-    } finally {
-      inflightRef.current.delete(emoji);
     }
   };
 

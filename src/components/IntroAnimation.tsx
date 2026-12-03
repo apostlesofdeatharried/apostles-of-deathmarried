@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useI18n } from '../context/I18nContext.js';
+import { ModalPortal } from './ModalPortal.js';
 
 interface IntroAnimationProps {
   onComplete: () => void;
@@ -47,17 +48,18 @@ export const IntroAnimation: React.FC<IntroAnimationProps> = ({ onComplete }) =>
   };
 
   return (
-    <AnimatePresence>
-      {phase !== 'dissolve' ? (
-        <motion.div
-          key="intro-curtain"
-          initial={{ opacity: 1 }}
-          exit={{ opacity: 0, transition: { duration: 0.6, ease: [0.22, 1, 0.36, 1] } }}
-          onClick={handleSkip}
-          className="fixed inset-0 z-50 bg-[#08080a] flex flex-col items-center justify-center select-none overflow-hidden cursor-pointer"
-          role="dialog"
-          aria-label="Prologue"
-        >
+    <ModalPortal lockScroll={phase !== 'dissolve'}>
+      <AnimatePresence>
+        {phase !== 'dissolve' ? (
+          <motion.div
+            key="intro-curtain"
+            initial={{ opacity: 1 }}
+            exit={{ opacity: 0, transition: { duration: 0.6, ease: [0.22, 1, 0.36, 1] } }}
+            onClick={handleSkip}
+            className="fixed inset-0 z-[9999] bg-[#08080a] flex flex-col items-center justify-center select-none overflow-hidden cursor-pointer"
+            role="dialog"
+            aria-label="Prologue"
+          >
           {/* Subtle analog texture */}
           <div className="absolute inset-0 bg-[radial-gradient(circle_at_50%_45%,rgba(35,32,38,0.3)_0%,rgba(8,8,10,0.95)_75%)] pointer-events-none" />
 
@@ -111,7 +113,8 @@ export const IntroAnimation: React.FC<IntroAnimationProps> = ({ onComplete }) =>
           </div>
         </motion.div>
       ) : null}
-    </AnimatePresence>
+      </AnimatePresence>
+    </ModalPortal>
   );
 };
 

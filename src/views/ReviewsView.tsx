@@ -88,7 +88,7 @@ export const ReviewsView: React.FC = () => {
     } finally {
       setCatalogLoading(false);
     }
-  }, [user]);
+  }, [user?.id]);
 
   const loadFeed = useCallback(async () => {
     setFeedLoading(true);
@@ -372,6 +372,13 @@ export const ReviewsView: React.FC = () => {
                           src={item.cover_url}
                           alt={item.title}
                           loading="lazy"
+                          fallback={
+                            item.target_type === 'track' ? (
+                              <Music className="w-5 h-5 text-[#736c64]" />
+                            ) : (
+                              <Disc3 className="w-5 h-5 text-[#736c64]" />
+                            )
+                          }
                           className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                         />
                       ) : item.target_type === 'track' ? (
@@ -606,264 +613,22 @@ export const ReviewsView: React.FC = () => {
           </div>
         ) : (
           <div className="space-y-4">
-            {reviews.map((rev) => {
-              const style = getScoreVisualStyle(rev.total_score);
-              const isOwn = Boolean(user && user.id === rev.user_id);
-              const playable = Boolean(
-                rev.target_has_local_audio || (rev.target_audio_url && rev.target_audio_url.trim().length > 0)
-              );
-              const isLongText = rev.has_text && rev.review_text.length > 480;
-              const isExpanded = Boolean(expandedReviewIds[rev.id]);
-
-              return (
-                <article
-                  key={rev.id}
-                  className={`relative rounded-2xl p-4 sm:p-5 border transition-colors ${
-                    rev.has_text
-                      ? 'aod-liquid-glass-card border-white/[0.1] hover:border-[#9e283b]/45'
-                      : 'aod-gothic-card border-white/[0.08] hover:border-white/[0.16]'
-                  }`}
-                >
-                  {/* Top Row: Release/Track Target + Author + Large Score Badge */}
-                  <div className="flex flex-col md:flex-row md:items-start justify-between gap-4">
-                    <div className="flex items-start gap-3.5 min-w-0 flex-1">
-                      {/* Clickable Cover */}
-                      <div
-                        onClick={() =>
-                          handleOpenTargetRelease({
-                            target_type: rev.target_type,
-                            target_id: rev.target_id,
-                            album_id: rev.target_album_id,
-                          })
-                        }
-                        className="relative w-14 h-14 sm:w-16 sm:h-16 rounded-xl overflow-hidden bg-[#18161e] border border-white/[0.1] shrink-0 cursor-pointer group flex items-center justify-center"
-                      >
-                        {rev.target_cover_url ? (
-                          <ProxiedImage
-                            src={rev.target_cover_url}
-                            alt={rev.target_title}
-                            loading="lazy"
-                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                          />
-                        ) : rev.target_type === 'track' ? (
-                          <Music className="w-5 h-5 text-[#736c64]" />
-                        ) : (
-                          <Disc3 className="w-5 h-5 text-[#736c64]" />
-                        )}
-                        {playable && (
-                          <button
-                            type="button"
-                            onClick={(e) =>
-                              handlePlayAudioTarget(e, {
-                                id: rev.target_id,
-                                title: rev.target_title,
-                                audio_url: rev.target_audio_url,
-                                has_local_audio: rev.target_has_local_audio,
-                                cover_url: rev.target_cover_url,
-                                duration_seconds: rev.target_duration_seconds,
-                                subtitle: rev.target_subtitle,
-                              })
-                            }
-                            aria-label={lang === 'ru' ? `Слушать ${rev.target_title}` : `Play ${rev.target_title}`}
-                            className="absolute inset-0 flex items-center justify-center bg-black/55 opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
-                          >
-                            <Play className="w-5 h-5 text-white fill-white" />
-                          </button>
-                        )}
-                      </div>
-
-                      {/* Target Title & Author Meta */}
-                      <div className="min-w-0 flex-1 space-y-2">
-                        <div>
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="font-mono text-[10px] uppercase tracking-[0.16em] text-[#c94a5e]">
-                              {rev.target_subtitle || rev.target_type}
-                            </span>
-                            {rev.target_release_year && (
-                              <span className="font-mono text-[10px] text-[#736c64] tabular-nums">
-                                {rev.target_release_year}
-                              </span>
-                            )}
-                            {rev.has_text && (
-                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/[0.05] border border-white/[0.09] font-mono text-[9px] uppercase tracking-wider text-[#ded8ce]">
-                                <FileText className="w-2.5 h-2.5 text-[#c94a5e]" />
-                                {lang === 'ru' ? 'Рецензия' : 'Review'}
-                              </span>
-                            )}
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              handleOpenTargetRelease({
-                                target_type: rev.target_type,
-                                target_id: rev.target_id,
-                                album_id: rev.target_album_id,
-                              })
-                            }
-                            className="group/title inline-flex items-center gap-1.5 text-left cursor-pointer max-w-full"
-                          >
-                            <h3 className="font-display text-xl sm:text-2xl text-[#f5f1ea] group-hover/title:text-white group-hover/title:underline underline-offset-4 decoration-[#9e283b] truncate">
-                              {rev.target_title}
-                            </h3>
-                            <ExternalLink className="w-3.5 h-3.5 text-[#6e675e] group-hover/title:text-[#c94a5e] shrink-0 transition-colors" />
-                          </button>
-                        </div>
-
-                        {/* Author Row */}
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                          <button
-                            type="button"
-                            onClick={() => goToProfile(rev.author_nickname)}
-                            className={`w-6 h-6 rounded-full overflow-hidden bg-black shrink-0 cursor-pointer ${rev.author_frame || 'border border-white/15'}`}
-                          >
-                            <ProxiedImage
-                              src={rev.author_avatar}
-                              fallbackSrc={DEFAULT_AVATAR}
-                              alt={rev.author_name}
-                              loading="lazy"
-                              className="w-full h-full object-cover"
-                            />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => goToProfile(rev.author_nickname)}
-                            className={`text-xs font-medium hover:underline cursor-pointer ${rev.author_name_style || 'text-[#ded8ce]'}`}
-                          >
-                            {rev.author_name}
-                          </button>
-                          <span className="font-mono text-[10px] text-[#736c64] hidden sm:inline">
-                            {formatHandle(rev.author_nickname)}
-                          </span>
-                          <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-white/[0.04] text-[#9e968b] tabular-nums">
-                            L{rev.author_level}
-                          </span>
-                          {renderEquippedTitle(rev.author_title || undefined, lang, true)}
-                          {renderEquippedBadge(rev.author_badge || undefined, lang, true)}
-                          <span className="font-mono text-[10px] text-[#6e675e] tabular-nums">
-                            · {formatReviewDate(rev.created_at, lang)}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Large Gothic 90-Point Score Badge */}
-                    <div
-                      className={`flex md:flex-col items-center md:items-end justify-between gap-1 px-3.5 py-2 rounded-xl border shrink-0 ${style.badgeClass}`}
-                    >
-                      <div className="flex items-baseline gap-1">
-                        <span className="font-display text-3xl sm:text-4xl font-semibold tabular-nums leading-none">
-                          {rev.total_score}
-                        </span>
-                        <span className="font-mono text-xs opacity-65">/ 90</span>
-                      </div>
-                      <span className="font-mono text-[9px] uppercase tracking-[0.16em] opacity-80">
-                        {lang === 'ru' ? style.tierRu : style.tierEn}
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* Compact 5-Criteria Breakdown */}
-                  <div className="mt-4 grid grid-cols-2 sm:grid-cols-5 gap-2">
-                    {REVIEW_CRITERIA.map((crit) => {
-                      const val = rev[crit.key];
-                      return (
-                        <div
-                          key={crit.key}
-                          className={`px-2.5 py-1.5 rounded-lg border flex items-center justify-between gap-1.5 ${
-                            crit.isMultiplier
-                              ? 'bg-[#220f15]/75 border-[#821c2c]/35'
-                              : 'bg-black/30 border-white/[0.06]'
-                          }`}
-                        >
-                          <span className="text-[11px] text-[#a69f95] truncate">
-                            {lang === 'ru' ? crit.short_ru : crit.short_en}
-                          </span>
-                          <span className="font-mono text-xs font-semibold text-[#f2eee9] tabular-nums shrink-0">
-                            {val}
-                          </span>
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  {/* Written Review Text (if present & approved) */}
-                  {rev.has_text && rev.review_text && (
-                    <div className="mt-4 pt-3.5 border-t border-white/[0.07] space-y-2">
-                      <p
-                        className={`text-sm text-[#e0dad0] leading-relaxed whitespace-pre-wrap break-words ${
-                          isLongText && !isExpanded ? 'line-clamp-5' : ''
-                        }`}
-                      >
-                        {rev.review_text}
-                      </p>
-                      {isLongText && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setExpandedReviewIds((prev) => ({ ...prev, [rev.id]: !prev[rev.id] }))
-                          }
-                          className="font-mono text-[11px] uppercase tracking-wider text-[#e28593] hover:text-white transition-colors cursor-pointer"
-                        >
-                          {isExpanded
-                            ? lang === 'ru'
-                              ? 'Свернуть'
-                              : 'Show less'
-                            : lang === 'ru'
-                              ? 'Читать полностью'
-                              : 'Read full review'}
-                        </button>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Footer: Unified 6-Emoji ReactionBar + Edit CTA */}
-                  <div className="mt-4 pt-3 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-3">
-                    <ReactionBar
-                      targetType="review"
-                      targetId={rev.id}
-                      initialSummary={rev.reactions}
-                    />
-
-                    {isOwn && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          openNewReview(
-                            {
-                              target_type: rev.target_type,
-                              target_id: rev.target_id,
-                              title: rev.target_title,
-                              subtitle: rev.target_subtitle,
-                              cover_url: rev.target_cover_url,
-                              release_year: rev.target_release_year,
-                            },
-                            {
-                              id: rev.id,
-                              target_type: rev.target_type,
-                              target_id: rev.target_id,
-                              c_lyrics: rev.c_lyrics,
-                              c_structure: rev.c_structure,
-                              c_sound: rev.c_sound,
-                              c_charisma: rev.c_charisma,
-                              c_vibe: rev.c_vibe,
-                              total_score: rev.total_score,
-                              review_text: rev.review_text,
-                              has_text: rev.has_text,
-                              status: rev.status,
-                              rejection_reason: rev.rejection_reason,
-                            }
-                          )
-                        }
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/[0.04] hover:bg-white/[0.1] border border-white/[0.08] font-mono text-[10px] uppercase tracking-wider text-[#b5aea4] hover:text-white transition-colors cursor-pointer"
-                      >
-                        <Edit3 className="w-3 h-3" />
-                        <span>{lang === 'ru' ? 'Изменить' : 'Edit'}</span>
-                      </button>
-                    )}
-                  </div>
-                </article>
-              );
-            })}
+            {reviews.map((rev) => (
+              <ReviewCard
+                key={rev.id}
+                rev={rev}
+                lang={lang}
+                isOwn={Boolean(user && user.id === rev.user_id)}
+                isExpanded={Boolean(expandedReviewIds[rev.id])}
+                onToggleExpand={() =>
+                  setExpandedReviewIds((prev) => ({ ...prev, [rev.id]: !prev[rev.id] }))
+                }
+                onOpenTargetRelease={handleOpenTargetRelease}
+                onPlayAudioTarget={handlePlayAudioTarget}
+                onGoToProfile={goToProfile}
+                onEditReview={openNewReview}
+              />
+            ))}
           </div>
         )}
       </section>
@@ -871,3 +636,305 @@ export const ReviewsView: React.FC = () => {
     </div>
   );
 };
+
+interface ReviewCardProps {
+  rev: ReviewItem;
+  lang: 'ru' | 'en';
+  isOwn: boolean;
+  isExpanded: boolean;
+  onToggleExpand: () => void;
+  onOpenTargetRelease: (params: {
+    target_type: ReviewTargetType;
+    target_id: string;
+    album_id?: string | null;
+  }) => void;
+  onPlayAudioTarget: (
+    e: React.MouseEvent,
+    params: {
+      id: string;
+      title: string;
+      audio_url?: string | null;
+      has_local_audio?: boolean;
+      cover_url?: string | null;
+      duration_seconds?: number;
+      subtitle?: string | null;
+    }
+  ) => void;
+  onGoToProfile: (nickname?: string) => void;
+  onEditReview: (target?: ReviewEditorTarget | null, existing?: ExistingUserReview | null) => void;
+}
+
+const ReviewCard: React.FC<ReviewCardProps> = React.memo(
+  ({
+    rev,
+    lang,
+    isOwn,
+    isExpanded,
+    onToggleExpand,
+    onOpenTargetRelease,
+    onPlayAudioTarget,
+    onGoToProfile,
+    onEditReview,
+  }) => {
+    const style = getScoreVisualStyle(rev.total_score);
+    const playable = Boolean(
+      rev.target_has_local_audio || (rev.target_audio_url && rev.target_audio_url.trim().length > 0)
+    );
+    const isLongText = rev.has_text && rev.review_text.length > 480;
+
+    return (
+      <article
+        className={`relative rounded-2xl p-4 sm:p-5 border transition-colors aod-gothic-card ${
+          rev.has_text
+            ? 'border-white/[0.11] hover:border-[#9e283b]/45'
+            : 'border-white/[0.08] hover:border-white/[0.16]'
+        }`}
+      >
+        {/* Top Row: Release/Track Target + Author + Large Score Badge */}
+        <div className="flex flex-col md:flex-row md:items-start justify-between gap-4">
+          <div className="flex items-start gap-3.5 min-w-0 flex-1">
+            {/* Clickable Cover */}
+            <div
+              onClick={() =>
+                onOpenTargetRelease({
+                  target_type: rev.target_type,
+                  target_id: rev.target_id,
+                  album_id: rev.target_album_id,
+                })
+              }
+              className="relative w-14 h-14 sm:w-16 sm:h-16 rounded-xl overflow-hidden bg-[#18161e] border border-white/[0.1] shrink-0 cursor-pointer group flex items-center justify-center"
+            >
+              {rev.target_cover_url ? (
+                <ProxiedImage
+                  src={rev.target_cover_url}
+                  alt={rev.target_title}
+                  loading="lazy"
+                  fallback={
+                    rev.target_type === 'track' ? (
+                      <Music className="w-5 h-5 text-[#736c64]" />
+                    ) : (
+                      <Disc3 className="w-5 h-5 text-[#736c64]" />
+                    )
+                  }
+                  className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                />
+              ) : rev.target_type === 'track' ? (
+                <Music className="w-5 h-5 text-[#736c64]" />
+              ) : (
+                <Disc3 className="w-5 h-5 text-[#736c64]" />
+              )}
+              {playable && (
+                <button
+                  type="button"
+                  onClick={(e) =>
+                    onPlayAudioTarget(e, {
+                      id: rev.target_id,
+                      title: rev.target_title,
+                      audio_url: rev.target_audio_url,
+                      has_local_audio: rev.target_has_local_audio,
+                      cover_url: rev.target_cover_url,
+                      duration_seconds: rev.target_duration_seconds,
+                      subtitle: rev.target_subtitle,
+                    })
+                  }
+                  aria-label={lang === 'ru' ? `Слушать ${rev.target_title}` : `Play ${rev.target_title}`}
+                  className="absolute inset-0 flex items-center justify-center bg-black/55 opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
+                >
+                  <Play className="w-5 h-5 text-white fill-white" />
+                </button>
+              )}
+            </div>
+
+            {/* Target Title & Author Meta */}
+            <div className="min-w-0 flex-1 space-y-2">
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="font-mono text-[10px] uppercase tracking-[0.16em] text-[#c94a5e]">
+                    {rev.target_subtitle || rev.target_type}
+                  </span>
+                  {rev.target_release_year && (
+                    <span className="font-mono text-[10px] text-[#736c64] tabular-nums">
+                      {rev.target_release_year}
+                    </span>
+                  )}
+                  {rev.has_text && (
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/[0.05] border border-white/[0.09] font-mono text-[9px] uppercase tracking-wider text-[#ded8ce]">
+                      <FileText className="w-2.5 h-2.5 text-[#c94a5e]" />
+                      {lang === 'ru' ? 'Рецензия' : 'Review'}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenTargetRelease({
+                      target_type: rev.target_type,
+                      target_id: rev.target_id,
+                      album_id: rev.target_album_id,
+                    })
+                  }
+                  className="group/title inline-flex items-center gap-1.5 text-left cursor-pointer max-w-full"
+                >
+                  <h3 className="font-display text-xl sm:text-2xl text-[#f5f1ea] group-hover/title:text-white group-hover/title:underline underline-offset-4 decoration-[#9e283b] truncate">
+                    {rev.target_title}
+                  </h3>
+                  <ExternalLink className="w-3.5 h-3.5 text-[#6e675e] group-hover/title:text-[#c94a5e] shrink-0 transition-colors" />
+                </button>
+              </div>
+
+              {/* Author Row */}
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <button
+                  type="button"
+                  onClick={() => onGoToProfile(rev.author_nickname)}
+                  className={`w-6 h-6 rounded-full overflow-hidden bg-black shrink-0 cursor-pointer ${rev.author_frame || 'border border-white/15'}`}
+                >
+                  <ProxiedImage
+                    src={rev.author_avatar}
+                    fallbackSrc={DEFAULT_AVATAR}
+                    alt={rev.author_name}
+                    loading="lazy"
+                    className="w-full h-full object-cover"
+                  />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onGoToProfile(rev.author_nickname)}
+                  className={`text-xs font-medium hover:underline cursor-pointer ${rev.author_name_style || 'text-[#ded8ce]'}`}
+                >
+                  {rev.author_name}
+                </button>
+                <span className="font-mono text-[10px] text-[#736c64] hidden sm:inline">
+                  {formatHandle(rev.author_nickname)}
+                </span>
+                <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-white/[0.04] text-[#9e968b] tabular-nums">
+                  L{rev.author_level}
+                </span>
+                {renderEquippedTitle(rev.author_title || undefined, lang, true)}
+                {renderEquippedBadge(rev.author_badge || undefined, lang, true)}
+                <span className="font-mono text-[10px] text-[#6e675e] tabular-nums">
+                  · {formatReviewDate(rev.created_at, lang)}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* Large Gothic 90-Point Score Badge */}
+          <div
+            className={`flex md:flex-col items-center md:items-end justify-between gap-1 px-3.5 py-2 rounded-xl border shrink-0 ${style.badgeClass}`}
+          >
+            <div className="flex items-baseline gap-1">
+              <span className="font-display text-3xl sm:text-4xl font-semibold tabular-nums leading-none">
+                {rev.total_score}
+              </span>
+              <span className="font-mono text-xs opacity-65">/ 90</span>
+            </div>
+            <span className="font-mono text-[9px] uppercase tracking-[0.16em] opacity-80">
+              {lang === 'ru' ? style.tierRu : style.tierEn}
+            </span>
+          </div>
+        </div>
+
+        {/* Compact 5-Criteria Breakdown */}
+        <div className="mt-4 grid grid-cols-2 sm:grid-cols-5 gap-2">
+          {REVIEW_CRITERIA.map((crit) => {
+            const val = rev[crit.key];
+            return (
+              <div
+                key={crit.key}
+                className={`px-2.5 py-1.5 rounded-lg border flex items-center justify-between gap-1.5 ${
+                  crit.isMultiplier
+                    ? 'bg-[#220f15]/75 border-[#821c2c]/35'
+                    : 'bg-black/30 border-white/[0.06]'
+                }`}
+              >
+                <span className="text-[11px] text-[#a69f95] truncate">
+                  {lang === 'ru' ? crit.short_ru : crit.short_en}
+                </span>
+                <span className="font-mono text-xs font-semibold text-[#f2eee9] tabular-nums shrink-0">
+                  {val}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Written Review Text (if present & approved) */}
+        {rev.has_text && rev.review_text && (
+          <div className="mt-4 pt-3.5 border-t border-white/[0.07] space-y-2">
+            <p
+              className={`text-sm text-[#e0dad0] leading-relaxed whitespace-pre-wrap break-words ${
+                isLongText && !isExpanded ? 'line-clamp-5' : ''
+              }`}
+            >
+              {rev.review_text}
+            </p>
+            {isLongText && (
+              <button
+                type="button"
+                onClick={onToggleExpand}
+                className="font-mono text-[11px] uppercase tracking-wider text-[#e28593] hover:text-white transition-colors cursor-pointer"
+              >
+                {isExpanded
+                  ? lang === 'ru'
+                    ? 'Свернуть'
+                    : 'Show less'
+                  : lang === 'ru'
+                    ? 'Читать полностью'
+                    : 'Read full review'}
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Footer: Unified 6-Emoji ReactionBar + Edit CTA */}
+        <div className="mt-4 pt-3 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-3">
+          <ReactionBar
+            targetType="review"
+            targetId={rev.id}
+            initialSummary={rev.reactions}
+          />
+
+          {isOwn && (
+            <button
+              type="button"
+              onClick={() =>
+                onEditReview(
+                  {
+                    target_type: rev.target_type,
+                    target_id: rev.target_id,
+                    title: rev.target_title,
+                    subtitle: rev.target_subtitle,
+                    cover_url: rev.target_cover_url,
+                    release_year: rev.target_release_year,
+                  },
+                  {
+                    id: rev.id,
+                    target_type: rev.target_type,
+                    target_id: rev.target_id,
+                    c_lyrics: rev.c_lyrics,
+                    c_structure: rev.c_structure,
+                    c_sound: rev.c_sound,
+                    c_charisma: rev.c_charisma,
+                    c_vibe: rev.c_vibe,
+                    total_score: rev.total_score,
+                    review_text: rev.review_text,
+                    has_text: rev.has_text,
+                    status: rev.status,
+                    rejection_reason: rev.rejection_reason,
+                  }
+                )
+              }
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/[0.04] hover:bg-white/[0.1] border border-white/[0.08] font-mono text-[10px] uppercase tracking-wider text-[#b5aea4] hover:text-white transition-colors cursor-pointer"
+            >
+              <Edit3 className="w-3 h-3" />
+              <span>{lang === 'ru' ? 'Изменить' : 'Edit'}</span>
+            </button>
+          )}
+        </div>
+      </article>
+    );
+  }
+);
+
+ReviewCard.displayName = 'ReviewCard';

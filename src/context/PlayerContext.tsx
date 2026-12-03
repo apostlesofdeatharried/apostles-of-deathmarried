@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import React, { createContext, useContext, useState, useRef, useEffect, useCallback, useMemo, useSyncExternalStore } from 'react';
 import { Track } from '../types/index.js';
 import { authFetch, getStoredToken } from './AuthContext.js';
 import { dispatchAchievementUnlocked } from '../components/AchievementToast.js';
@@ -35,10 +35,17 @@ interface PlayerContextType {
   hidePlayer: () => void;
 }
 
-interface PlayerProgressContextType {
+interface PlayerProgressSnapshot {
   progress: number;
   duration: number;
 }
+
+interface PlayerProgressStore {
+  subscribe: (listener: () => void) => () => void;
+  getSnapshot: () => PlayerProgressSnapshot;
+}
+
+const DEFAULT_PROGRESS_SNAPSHOT: PlayerProgressSnapshot = { progress: 0, duration: 0 };
 
 const PlayerContext = createContext<PlayerContextType>({
   currentTrack: null,
@@ -67,9 +74,9 @@ const PlayerContext = createContext<PlayerContextType>({
   hidePlayer: () => {},
 });
 
-const PlayerProgressContext = createContext<PlayerProgressContextType>({
-  progress: 0,
-  duration: 0,
+const PlayerProgressContext = createContext<PlayerProgressStore>({
+  subscribe: () => () => {},
+  getSnapshot: () => DEFAULT_PROGRESS_SNAPSHOT,
 });
 
 export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -78,8 +85,6 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [isVisible, setIsVisible] = useState(false);
   const [isLoadingAudio, setIsLoadingAudio] = useState(false);
   const [playbackError, setPlaybackError] = useState<string | null>(null);
-  const [progress, setProgress] = useState(0);
-  const [duration, setDuration] = useState(0);
   const [volume, setVolumeState] = useState(0.8);
   const [isMuted, setIsMuted] = useState(false);
   const [shuffle, setShuffle] = useState(false);
@@ -105,15 +110,34 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   } | null>(null);
   const lastTimeRef = useRef<number>(0);
   const durationRef = useRef<number>(0);
+  const progressSnapshotRef = useRef<PlayerProgressSnapshot>(DEFAULT_PROGRESS_SNAPSHOT);
+  const progressListenersRef = useRef<Set<() => void>>(new Set());
   const wantPlayRef = useRef<boolean>(false);
+
+  const emitProgressChange = useCallback(
+    (nextProgress?: number, nextDuration?: number, force = false) => {
+      const prev = progressSnapshotRef.current;
+      const p = nextProgress !== undefined ? nextProgress : prev.progress;
+      const d = nextDuration !== undefined ? nextDuration : prev.duration;
+      if (nextDuration !== undefined) {
+        durationRef.current = nextDuration;
+      }
+      if (!force && Math.abs(p - prev.progress) < 0.05 && d === prev.duration) {
+        return;
+      }
+      progressSnapshotRef.current = { progress: p, duration: d };
+      progressListenersRef.current.forEach((listener) => {
+        try {
+          listener();
+        } catch {}
+      });
+    },
+    []
+  );
 
   useEffect(() => {
     queueRef.current = queue;
   }, [queue]);
-
-  useEffect(() => {
-    durationRef.current = duration;
-  }, [duration]);
 
   const sendListeningHeartbeat = useCallback(
     (forceAlbumCompleted = false, trackOverride?: Track | null) => {
@@ -200,14 +224,14 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     const syncDurationFromAudio = () => {
       const d = audio.duration;
       if (Number.isFinite(d) && d > 0) {
-        setDuration(d);
+        emitProgressChange(undefined, d);
       }
     };
 
     const onTimeUpdate = () => {
       const nextTime = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
-      setProgress(nextTime);
-      syncDurationFromAudio();
+      const audioDur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : undefined;
+      emitProgressChange(nextTime, audioDur);
       const delta = nextTime - lastTimeRef.current;
       // Anti-AFK: count clean seconds ONLY when unpaused, not ended, unmuted, volume > 0, and playback genuinely advances
       if (!audio.paused && !audio.ended && !audio.muted && audio.volume > 0 && delta > 0 && delta < 2.5) {
@@ -312,7 +336,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         prefetchAudioRef.current = null;
       }
     };
-  }, [reportTrackCompletion, sendListeningHeartbeat]);
+  }, [emitProgressChange, reportTrackCompletion, sendListeningHeartbeat]);
 
   // Warm metadata for the next track in queue gently without competing with active stream
   useEffect(() => {
@@ -362,8 +386,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setCurrentTrack(track);
     setIsVisible(true);
     setPlaybackError(null);
-    setProgress(0);
-    setDuration(track.duration_seconds && track.duration_seconds > 0 ? track.duration_seconds : 0);
+    emitProgressChange(
+      0,
+      track.duration_seconds && track.duration_seconds > 0 ? track.duration_seconds : 0,
+      true
+    );
 
     if (newQueue && newQueue.length > 0) {
       setQueue(newQueue);
@@ -531,8 +558,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
     audioRef.current.currentTime = clamped;
     lastTimeRef.current = clamped;
-    setProgress(clamped);
-  }, []);
+    emitProgressChange(clamped, undefined, true);
+  }, [emitProgressChange]);
 
   const setVolume = useCallback((val: number) => {
     const clamped = Math.max(0, Math.min(1, Number.isFinite(val) ? val : 0.8));
@@ -637,11 +664,22 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     ]
   );
 
-  const progressValue = useMemo(() => ({ progress, duration }), [progress, duration]);
+  const progressStore = useMemo<PlayerProgressStore>(
+    () => ({
+      subscribe: (listener: () => void) => {
+        progressListenersRef.current.add(listener);
+        return () => {
+          progressListenersRef.current.delete(listener);
+        };
+      },
+      getSnapshot: () => progressSnapshotRef.current,
+    }),
+    []
+  );
 
   return (
     <PlayerContext.Provider value={contextValue}>
-      <PlayerProgressContext.Provider value={progressValue}>
+      <PlayerProgressContext.Provider value={progressStore}>
         {children}
       </PlayerProgressContext.Provider>
     </PlayerContext.Provider>
@@ -649,4 +687,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 };
 
 export const usePlayer = () => useContext(PlayerContext);
-export const usePlayerProgress = () => useContext(PlayerProgressContext);
+export const usePlayerProgress = (): PlayerProgressSnapshot => {
+  const store = useContext(PlayerProgressContext);
+  return useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+};

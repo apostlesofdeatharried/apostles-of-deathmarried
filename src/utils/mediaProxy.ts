@@ -26,8 +26,41 @@ export function setMediaProxyPreferred(preferred: boolean): void {
   } catch {}
 }
 
+export function encodeUploadSubpath(subpathWithQuery: string): string {
+  const qIdx = subpathWithQuery.indexOf('?');
+  const hIdx = subpathWithQuery.indexOf('#');
+  const splitIdx =
+    qIdx >= 0 && hIdx >= 0 ? Math.min(qIdx, hIdx) : qIdx >= 0 ? qIdx : hIdx >= 0 ? hIdx : -1;
+  const pathPart = splitIdx >= 0 ? subpathWithQuery.slice(0, splitIdx) : subpathWithQuery;
+  const suffixPart = splitIdx >= 0 ? subpathWithQuery.slice(splitIdx) : '';
+
+  const encodedSegments = pathPart
+    .split('/')
+    .filter((seg) => seg.length > 0)
+    .map((seg) => {
+      try {
+        return encodeURIComponent(decodeURIComponent(seg));
+      } catch {
+        return encodeURIComponent(seg);
+      }
+    });
+
+  return `${encodedSegments.join('/')}${suffixPart}`;
+}
+
+function isLegacySupabaseMediaUrl(rawUrl: string): boolean {
+  if (!rawUrl) return false;
+  if (/\/storage\/v1\/object\//i.test(rawUrl)) return true;
+  try {
+    const parsed = new URL(rawUrl, 'http://localhost');
+    return parsed.hostname.endsWith('.supabase.co') || parsed.hostname === 'supabase.co';
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Extracts `<subpath>[?query]` from `/uploads/...`, `/api/media-proxy/...`,
+ * Extracts segment-encoded `<subpath>[?query]` from `/uploads/...`, `/api/media-proxy/...`,
  * or direct Yandex S3 / Supabase Storage upload URLs.
  */
 export function extractUploadSubpathWithQuery(rawUrl: string): string | null {
@@ -45,7 +78,9 @@ export function extractUploadSubpathWithQuery(rawUrl: string): string | null {
   const normalizeClean = (subpath: string): string | null => {
     const clean = subpath.replace(/^\/+/, '');
     if (!clean || clean.includes('..') || clean.includes('\0')) return null;
-    return `${clean}${queryPart}`;
+    const encoded = encodeUploadSubpath(clean);
+    if (!encoded) return null;
+    return encoded.includes('?') ? encoded : `${encoded}${queryPart}`;
   };
 
   if (pathPart.startsWith('/api/media-proxy/')) {
@@ -69,10 +104,12 @@ export function extractUploadSubpathWithQuery(rawUrl: string): string | null {
     if (uploadsIdx >= 0) {
       return normalizeClean(`${parsed.pathname.slice(uploadsIdx + '/uploads/'.length)}${parsed.search}`);
     }
-    // Supabase public object URL: .../storage/v1/object/public/<bucket>/media/<file>
-    const supabaseMediaMatch = parsed.pathname.match(/\/storage\/v1\/object\/public\/[^/]+\/media\/(.+)$/);
-    if (supabaseMediaMatch?.[1]) {
-      return normalizeClean(`${supabaseMediaMatch[1]}${parsed.search}`);
+    // Supabase object URL: .../storage/v1/object/(public|sign|authenticated)/<bucket>/(uploads|media)?/<file>
+    const supabaseObjectMatch = parsed.pathname.match(
+      /\/storage\/v1\/object\/(?:public|sign|authenticated)\/[^/]+\/(?:uploads\/|media\/)?(.+)$/
+    );
+    if (supabaseObjectMatch?.[1]) {
+      return normalizeClean(`${supabaseObjectMatch[1]}${parsed.search}`);
     }
   } catch {
     return null;
@@ -90,9 +127,9 @@ export function toProxyMediaUrl(rawUrl: string): string | null {
 export function toDirectMediaUrl(rawUrl: string): string {
   const trimmed = (rawUrl || '').trim();
   if (!trimmed) return '';
-  if (trimmed.startsWith('/api/media-proxy/')) {
-    const sub = trimmed.slice('/api/media-proxy/'.length).replace(/^\/+/, '');
-    return `/uploads/${sub}`;
+  if (trimmed.startsWith('/api/media-proxy/') || trimmed.startsWith('/uploads/') || isLegacySupabaseMediaUrl(trimmed)) {
+    const sub = extractUploadSubpathWithQuery(trimmed);
+    if (sub) return `/uploads/${sub}`;
   }
   return trimmed;
 }
@@ -107,6 +144,10 @@ export function resolvePreferredMediaUrl(rawUrl: string): string {
   if (isMediaProxyPreferred()) {
     const proxied = toProxyMediaUrl(trimmed);
     if (proxied) return proxied;
+  }
+  if (trimmed.startsWith('/uploads/') || isLegacySupabaseMediaUrl(trimmed)) {
+    const sub = extractUploadSubpathWithQuery(trimmed);
+    if (sub) return `/uploads/${sub}`;
   }
   return trimmed;
 }

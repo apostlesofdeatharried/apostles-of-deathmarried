@@ -10,6 +10,7 @@ import { dispatchAchievementUnlocked } from '../components/AchievementToast.js';
 import { ProxiedImage } from '../components/ProxiedMedia.js';
 import { GothicSectionDivider } from '../components/GothicOrnament.js';
 import { ReactionBar } from '../components/ReactionBar.js';
+import { ModalPortal } from '../components/ModalPortal.js';
 import {
   MessageSquare,
   Clock,
@@ -1469,12 +1470,13 @@ export const CommunityView: React.FC = () => {
 
       {/* CREATE POST MODAL */}
       {createModalOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fadeIn"
-        >
-          <div className="relative w-full max-w-lg max-h-[90dvh] overflow-y-auto aod-liquid-glass-modal aod-modal-panel rounded-xl p-5 sm:p-6 space-y-5 shadow-2xl">
+        <ModalPortal>
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md overflow-y-auto overscroll-contain animate-fadeIn"
+          >
+            <div className="relative my-auto w-full max-w-lg max-h-[90dvh] overflow-y-auto aod-liquid-glass-modal aod-modal-panel rounded-xl p-5 sm:p-6 space-y-5 shadow-2xl">
             <div className="flex items-center justify-between border-b border-white/[0.08] pb-3">
               <h2 className="font-display text-lg tracking-wider uppercase text-[#f2eee9] font-medium">
                 {t('newTopic')}
@@ -1595,17 +1597,19 @@ export const CommunityView: React.FC = () => {
               </div>
             </form>
           </div>
-        </div>
+          </div>
+        </ModalPortal>
       )}
 
       {/* EDIT POST MODAL */}
       {editModalOpen && activePost && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fadeIn"
-        >
-          <div className="relative w-full max-w-lg max-h-[90dvh] overflow-y-auto aod-liquid-glass-modal aod-modal-panel rounded-xl p-5 sm:p-6 space-y-5 shadow-2xl">
+        <ModalPortal>
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md overflow-y-auto overscroll-contain animate-fadeIn"
+          >
+            <div className="relative my-auto w-full max-w-lg max-h-[90dvh] overflow-y-auto aod-liquid-glass-modal aod-modal-panel rounded-xl p-5 sm:p-6 space-y-5 shadow-2xl">
             <div className="flex items-center justify-between border-b border-white/[0.08] pb-3">
               <h2 className="font-display text-lg tracking-wider uppercase text-[#f2eee9] font-medium">
                 {t('editBtn')}
@@ -1683,17 +1687,19 @@ export const CommunityView: React.FC = () => {
               </div>
             </form>
           </div>
-        </div>
+          </div>
+        </ModalPortal>
       )}
 
       {/* DELETE CONFIRMATION MODAL */}
       {deleteTarget && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fadeIn"
-        >
-          <div className="relative w-full max-w-md max-h-[90dvh] overflow-y-auto aod-liquid-glass-modal aod-modal-panel !border-red-900/60 rounded-xl p-5 sm:p-6 space-y-4 shadow-2xl">
+        <ModalPortal>
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md overflow-y-auto overscroll-contain animate-fadeIn"
+          >
+            <div className="relative my-auto w-full max-w-md max-h-[90dvh] overflow-y-auto aod-liquid-glass-modal aod-modal-panel !border-red-900/60 rounded-xl p-5 sm:p-6 space-y-4 shadow-2xl">
             <div className="flex items-center gap-3">
               <div className="w-10 h-10 rounded-full bg-red-950/60 border border-red-800 flex items-center justify-center text-red-400 shrink-0">
                 <Trash2 className="w-5 h-5" />
@@ -1733,17 +1739,19 @@ export const CommunityView: React.FC = () => {
               </button>
             </div>
           </div>
-        </div>
+          </div>
+        </ModalPortal>
       )}
 
       {/* REPORT MODAL */}
       {reportModalOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fadeIn"
-        >
-          <div className="relative w-full max-w-md max-h-[90dvh] overflow-y-auto aod-liquid-glass-modal aod-modal-panel rounded-xl p-5 sm:p-6 space-y-4 shadow-2xl">
+        <ModalPortal>
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md overflow-y-auto overscroll-contain animate-fadeIn"
+          >
+            <div className="relative my-auto w-full max-w-md max-h-[90dvh] overflow-y-auto aod-liquid-glass-modal aod-modal-panel rounded-xl p-5 sm:p-6 space-y-4 shadow-2xl">
             <div className="flex items-center justify-between border-b border-white/[0.08] pb-3">
               <h2 className="font-display text-base tracking-wider uppercase text-[#f2eee9]">
                 {lang === 'ru' ? 'Пожаловаться на нарушение' : 'Report Violation'}
@@ -1788,7 +1796,8 @@ export const CommunityView: React.FC = () => {
               </div>
             </form>
           </div>
-        </div>
+          </div>
+        </ModalPortal>
       )}
 
       {/* Subtle Forum Rules Footer Link */}

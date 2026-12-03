@@ -100,7 +100,7 @@ const HiddenSectionCard: React.FC<{ nickname: string; label?: string }> = ({ nic
 
 export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
   const { lang } = useI18n();
-  const { user, loading: authLoading, openAuth, refresh } = useAuth();
+  const { user, loading: authLoading, openAuth, refresh, patchUser } = useAuth();
 
   const [profile, setProfile] = useState<any>(null);
   const [loading, setLoading] = useState(true);
@@ -538,13 +538,46 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ item_id: itemId, equip: !currentlyEquipped }),
       });
-      const data = await safeJson<any>(res, {});
+      const data = await safeJson<{
+        ok?: boolean;
+        is_equipped?: boolean;
+        category?: string;
+        equipped?: Record<string, string | null>;
+        inventory?: any[];
+        newly_unlocked_achievements?: any[];
+      }>(res, {});
       if (res.ok) {
         if (data.newly_unlocked_achievements?.length) {
           dispatchAchievementUnlocked(data.newly_unlocked_achievements);
         }
-        await refresh();
-        await fetchProfile({ silent: true });
+        const effectiveEquipped =
+          typeof data.is_equipped === 'boolean' ? data.is_equipped : !currentlyEquipped;
+        if (data.equipped && typeof data.equipped === 'object') {
+          patchUser(data.equipped as any);
+        }
+        setProfile((prev: any) => {
+          if (!prev) return prev;
+          const nextInventory = Array.isArray(data.inventory)
+            ? data.inventory
+            : Array.isArray(prev.inventory)
+              ? prev.inventory.map((inv: any) => {
+                  const invItemId = inv.item_id || inv.id;
+                  if (data.category && inv.category === data.category) {
+                    if (invItemId === itemId) return { ...inv, is_equipped: effectiveEquipped ? 1 : 0 };
+                    return effectiveEquipped ? { ...inv, is_equipped: 0 } : inv;
+                  }
+                  if (invItemId === itemId) return { ...inv, is_equipped: effectiveEquipped ? 1 : 0 };
+                  return inv;
+                })
+              : prev.inventory;
+          return {
+            ...prev,
+            ...(data.equipped && typeof data.equipped === 'object' ? data.equipped : {}),
+            inventory: nextInventory,
+          };
+        });
+        refresh().catch(() => {});
+        fetchProfile({ silent: true }).catch(() => {});
       }
     } finally {
       setEquipLoadingId(null);
@@ -1464,8 +1497,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ targetNickname }) => {
                   ? 'border-[#2f5e42]/55 bg-[#0e1712]/80'
                   : q.can_claim
                     ? highlightBonus
-                      ? 'aod-liquid-glass-card border-[#e5a85c]/65 shadow-[0_0_24px_rgba(168,43,62,0.28)]'
-                      : 'aod-liquid-glass-card border-[#c94a5e]/60'
+                      ? 'aod-gothic-card border-[#e5a85c]/65 shadow-[0_0_24px_rgba(168,43,62,0.28)]'
+                      : 'aod-gothic-card border-[#c94a5e]/60'
                     : 'aod-gothic-card border-white/[0.08]'
               }`}
             >

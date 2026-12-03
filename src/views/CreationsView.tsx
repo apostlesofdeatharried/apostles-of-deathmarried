@@ -10,6 +10,7 @@ import { dispatchAchievementUnlocked } from '../components/AchievementToast.js';
 import { ProxiedImage, ProxiedAudio, ProxiedVideo } from '../components/ProxiedMedia.js';
 import { GothicSectionDivider } from '../components/GothicOrnament.js';
 import { ReactionBar } from '../components/ReactionBar.js';
+import { ModalPortal } from '../components/ModalPortal.js';
 import {
   Sparkles,
   Search,
@@ -772,13 +773,13 @@ export const CreationsView: React.FC = () => {
 
                 {/* Status badge */}
                 {creation.status === 'pending' && (
-                  <div className="absolute top-2.5 left-2.5 font-mono text-[10px] px-2 py-0.5 rounded bg-[#fbbf24]/20 border border-[#fbbf24]/40 text-[#fbbf24] backdrop-blur-sm">
+                  <div className="absolute top-2.5 left-2.5 font-mono text-[10px] px-2 py-0.5 rounded bg-[#2a1f08]/90 border border-[#fbbf24]/45 text-[#fbbf24]">
                     {t('statusPending')}
                   </div>
                 )}
 
                 {/* Category tag */}
-                <div className="absolute bottom-2.5 left-2.5 font-mono text-[10px] uppercase tracking-wider px-2 py-0.5 rounded bg-black/60 border border-white/10 text-[#ded8ce] backdrop-blur-sm">
+                <div className="absolute bottom-2.5 left-2.5 font-mono text-[10px] uppercase tracking-wider px-2 py-0.5 rounded bg-black/80 border border-white/10 text-[#ded8ce]">
                   {lang === 'ru'
                     ? (categoryLabels[creation.category]?.labelRu || creation.category)
                     : (categoryLabels[creation.category]?.labelEn || creation.category)}
@@ -838,12 +839,13 @@ export const CreationsView: React.FC = () => {
 
       {/* DETAIL MODAL */}
       {activeCreation && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-[110] flex items-center justify-center p-3 sm:p-4 bg-black/85 backdrop-blur-md animate-fadeIn"
-        >
-          <div className="relative w-full max-w-3xl aod-liquid-glass-modal aod-modal-panel rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90dvh]">
+        <ModalPortal>
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/85 backdrop-blur-md overflow-y-auto overscroll-contain animate-fadeIn"
+          >
+            <div className="relative my-auto w-full max-w-3xl aod-liquid-glass-modal aod-modal-panel rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90dvh]">
             {/* Top Bar */}
             <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 border-b border-white/[0.08] bg-[#111015]/75">
               <div className="flex flex-wrap items-center gap-3 min-w-0">
@@ -1175,17 +1177,19 @@ export const CreationsView: React.FC = () => {
               </div>
             </div>
           </div>
-        </div>
+          </div>
+        </ModalPortal>
       )}
 
       {/* PUBLISH MODAL */}
       {publishModalOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fadeIn"
-        >
-          <div className="relative w-full max-w-lg max-h-[90dvh] overflow-y-auto aod-liquid-glass-modal aod-modal-panel rounded-xl p-5 sm:p-6 space-y-5 shadow-2xl">
+        <ModalPortal>
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md overflow-y-auto overscroll-contain animate-fadeIn"
+          >
+            <div className="relative my-auto w-full max-w-lg max-h-[90dvh] overflow-y-auto aod-liquid-glass-modal aod-modal-panel rounded-xl p-5 sm:p-6 space-y-5 shadow-2xl">
             <div className="flex items-center justify-between border-b border-white/[0.08] pb-3">
               <h2 className="font-display text-lg tracking-wider uppercase text-[#f2eee9] font-medium">
                 {t('publishCreation')}
@@ -1304,17 +1308,19 @@ export const CreationsView: React.FC = () => {
               </div>
             </form>
           </div>
-        </div>
+          </div>
+        </ModalPortal>
       )}
 
       {/* EDIT CREATION MODAL */}
       {editModalOpen && activeCreation && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fadeIn"
-        >
-          <div className="relative w-full max-w-lg max-h-[90dvh] overflow-y-auto aod-liquid-glass-modal aod-modal-panel rounded-xl p-5 sm:p-6 space-y-5 shadow-2xl">
+        <ModalPortal>
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md overflow-y-auto overscroll-contain animate-fadeIn"
+          >
+            <div className="relative my-auto w-full max-w-lg max-h-[90dvh] overflow-y-auto aod-liquid-glass-modal aod-modal-panel rounded-xl p-5 sm:p-6 space-y-5 shadow-2xl">
             <div className="flex items-center justify-between border-b border-white/[0.08] pb-3">
               <h2 className="font-display text-lg tracking-wider uppercase text-[#f2eee9] font-medium">
                 {t('editBtn')}
@@ -1410,17 +1416,19 @@ export const CreationsView: React.FC = () => {
               </div>
             </form>
           </div>
-        </div>
+          </div>
+        </ModalPortal>
       )}
 
       {/* DELETE CONFIRMATION MODAL */}
       {deleteTarget && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fadeIn"
-        >
-          <div className="relative w-full max-w-md max-h-[90dvh] overflow-y-auto aod-liquid-glass-modal aod-modal-panel !border-red-900/60 rounded-xl p-5 sm:p-6 space-y-4 shadow-2xl">
+        <ModalPortal>
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md overflow-y-auto overscroll-contain animate-fadeIn"
+          >
+            <div className="relative my-auto w-full max-w-md max-h-[90dvh] overflow-y-auto aod-liquid-glass-modal aod-modal-panel !border-red-900/60 rounded-xl p-5 sm:p-6 space-y-4 shadow-2xl">
             <div className="flex items-center gap-3">
               <div className="w-10 h-10 rounded-full bg-red-950/60 border border-red-800 flex items-center justify-center text-red-400 shrink-0">
                 <Trash2 className="w-5 h-5" />
@@ -1460,7 +1468,8 @@ export const CreationsView: React.FC = () => {
               </button>
             </div>
           </div>
-        </div>
+          </div>
+        </ModalPortal>
       )}
 
       {/* Subtle Creations Rules Footer Link */}

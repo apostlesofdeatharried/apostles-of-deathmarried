@@ -8,6 +8,7 @@ import { CoverArt } from '../components/CoverArt.js';
 import { ReleaseComments } from '../components/ReleaseComments.js';
 import { ShareCardModal } from '../components/ShareCardModal.js';
 import { ReviewEditorModal, ReviewEditorTarget } from '../components/ReviewEditorModal.js';
+import { ModalPortal } from '../components/ModalPortal.js';
 import { dispatchAchievementUnlocked } from '../components/AchievementToast.js';
 import { GothicCornerOrnaments, GothicSectionDivider } from '../components/GothicOrnament.js';
 import { getScoreVisualStyle } from '../utils/reviewTheme.js';
@@ -903,7 +904,7 @@ export const ArchiveView: React.FC = () => {
                             e.stopPropagation();
                             handlePlayAlbum(album);
                           }}
-                          className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/25 text-white flex items-center justify-center backdrop-blur-sm transition-transform hover:scale-105 cursor-pointer shrink-0"
+                          className="w-9 h-9 rounded-full bg-black/75 hover:bg-white/25 text-white flex items-center justify-center transition-transform hover:scale-105 cursor-pointer shrink-0"
                           aria-label={`Play ${album.title}`}
                         >
                           <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
@@ -995,7 +996,7 @@ export const ArchiveView: React.FC = () => {
                             e.stopPropagation();
                             handlePlayAlbum(ep);
                           }}
-                          className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/25 text-white flex items-center justify-center backdrop-blur-sm transition-transform hover:scale-105 cursor-pointer shrink-0"
+                          className="w-9 h-9 rounded-full bg-black/75 hover:bg-white/25 text-white flex items-center justify-center transition-transform hover:scale-105 cursor-pointer shrink-0"
                           aria-label={`Play ${ep.title}`}
                         >
                           <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
@@ -1152,13 +1153,14 @@ export const ArchiveView: React.FC = () => {
 
       {/* SELECTED SINGLE DETAIL MODAL */}
       {selectedSingle && (
-        <div
-          className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm animate-fadeIn"
-          role="dialog"
-          aria-modal="true"
-          aria-label={selectedSingle.title}
-        >
-          <div className="relative w-full max-w-lg aod-liquid-glass-modal aod-modal-panel border border-white/[0.12] rounded-xl p-5 sm:p-8 max-h-[90dvh] overflow-y-auto space-y-6">
+        <ModalPortal>
+          <div
+            className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm overflow-y-auto overscroll-contain animate-fadeIn"
+            role="dialog"
+            aria-modal="true"
+            aria-label={selectedSingle.title}
+          >
+            <div className="relative my-auto w-full max-w-lg aod-liquid-glass-modal aod-modal-panel border border-white/[0.12] rounded-xl p-5 sm:p-8 max-h-[90dvh] overflow-y-auto space-y-6">
             <button
               onClick={() => setSelectedSingle(null)}
               className="absolute top-4 right-4 text-ash hover:text-white cursor-pointer p-1"
@@ -1275,18 +1277,20 @@ export const ArchiveView: React.FC = () => {
               </div>
             </div>
           </div>
-        </div>
+          </div>
+        </ModalPortal>
       )}
 
       {/* Lyrics Modal */}
       {selectedLyricsTrack && (
-        <div
-          className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm animate-fadeIn"
-          role="dialog"
-          aria-modal="true"
-          aria-label={selectedLyricsTrack.title}
-        >
-          <div className="relative w-full max-w-lg aod-liquid-glass-modal aod-modal-panel border border-white/[0.12] rounded-xl p-5 sm:p-8 max-h-[88dvh] overflow-y-auto space-y-6">
+        <ModalPortal>
+          <div
+            className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm overflow-y-auto overscroll-contain animate-fadeIn"
+            role="dialog"
+            aria-modal="true"
+            aria-label={selectedLyricsTrack.title}
+          >
+            <div className="relative my-auto w-full max-w-lg aod-liquid-glass-modal aod-modal-panel border border-white/[0.12] rounded-xl p-5 sm:p-8 max-h-[88dvh] overflow-y-auto space-y-6">
             <button
               onClick={() => setSelectedLyricsTrack(null)}
               className="absolute top-4 right-4 text-ash hover:text-white cursor-pointer"
@@ -1320,18 +1324,20 @@ export const ArchiveView: React.FC = () => {
               )}
             </div>
           </div>
-        </div>
+          </div>
+        </ModalPortal>
       )}
 
       {/* Admin Add Album Modal */}
       {newAlbumModal && (
-        <div
-          className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm animate-fadeIn"
-          role="dialog"
-          aria-modal="true"
-          aria-label={t('newAlbumBtn')}
-        >
-          <div className="relative w-full max-w-md max-h-[90dvh] overflow-y-auto aod-liquid-glass-modal aod-modal-panel border border-white/[0.12] rounded-xl p-5 sm:p-6 space-y-4">
+        <ModalPortal>
+          <div
+            className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm overflow-y-auto overscroll-contain animate-fadeIn"
+            role="dialog"
+            aria-modal="true"
+            aria-label={t('newAlbumBtn')}
+          >
+            <div className="relative my-auto w-full max-w-md max-h-[90dvh] overflow-y-auto aod-liquid-glass-modal aod-modal-panel border border-white/[0.12] rounded-xl p-5 sm:p-6 space-y-4">
             <button
               onClick={() => setNewAlbumModal(false)}
               className="absolute top-4 right-4 text-ash hover:text-white cursor-pointer"
@@ -1420,18 +1426,20 @@ export const ArchiveView: React.FC = () => {
               </button>
             </form>
           </div>
-        </div>
+          </div>
+        </ModalPortal>
       )}
 
       {/* Streaming Platform Notice Modal */}
       {streamingToast && (
-        <div
-          className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fadeIn"
-          role="dialog"
-          aria-modal="true"
-          aria-label={streamingToast.title}
-        >
-          <div className="aod-liquid-glass-modal aod-modal-panel border border-white/[0.12] rounded-xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-5 sm:p-6 space-y-4 relative">
+        <ModalPortal>
+          <div
+            className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm overflow-y-auto overscroll-contain animate-fadeIn"
+            role="dialog"
+            aria-modal="true"
+            aria-label={streamingToast.title}
+          >
+            <div className="my-auto aod-liquid-glass-modal aod-modal-panel border border-white/[0.12] rounded-xl max-w-md w-full max-h-[90dvh] overflow-y-auto p-5 sm:p-6 space-y-4 relative">
             <button
               onClick={() => setStreamingToast(null)}
               className="absolute top-4 right-4 text-ash hover:text-white p-1 cursor-pointer"
@@ -1466,7 +1474,8 @@ export const ArchiveView: React.FC = () => {
               </button>
             </div>
           </div>
-        </div>
+          </div>
+        </ModalPortal>
       )}
 
       {/* Viral Quote Share Card Modal */}

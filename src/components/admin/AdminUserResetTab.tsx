@@ -4,6 +4,7 @@ import { RotateCcw, AlertTriangle, Search, ShieldAlert, CheckSquare, X } from 'l
 import { authFetch } from '../../context/AuthContext.js';
 import { safeJson } from '../../utils/logic.js';
 import { formatHandle } from '../../utils/cosmetics.js';
+import { ModalPortal } from '../ModalPortal.js';
 
 interface Props {
   usersList: any[];
@@ -311,22 +312,23 @@ export const AdminUserResetTab: React.FC<Props> = ({
       </div>
 
       {/* Confirmation Modal */}
-      <AnimatePresence>
-        {confirmOpen && (
-          <div role="dialog" aria-modal="true" className="fixed inset-0 z-[110] flex items-center justify-center p-4">
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              onClick={() => !submitting && setConfirmOpen(false)}
-              className="absolute inset-0 bg-black/85 backdrop-blur-sm"
-            />
-            <motion.div
-              initial={{ opacity: 0, scale: 0.95 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.95 }}
-              className="relative w-full max-w-md bg-[#141217] border border-red-800/70 rounded-xl p-6 space-y-4 z-10 shadow-2xl"
-            >
+      <ModalPortal lockScroll={confirmOpen}>
+        <AnimatePresence>
+          {confirmOpen && (
+            <div role="dialog" aria-modal="true" className="fixed inset-0 z-[9999] flex items-center justify-center p-4 overflow-y-auto overscroll-contain">
+              <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                onClick={() => !submitting && setConfirmOpen(false)}
+                className="fixed inset-0 bg-black/85 backdrop-blur-sm"
+              />
+              <motion.div
+                initial={{ opacity: 0, scale: 0.95 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={{ opacity: 0, scale: 0.95 }}
+                className="relative my-auto w-full max-w-md bg-[#141217] border border-red-800/70 rounded-xl p-6 space-y-4 z-10 shadow-2xl"
+              >
               <div className="flex items-start justify-between gap-3">
                 <div className="flex items-center gap-2.5 text-red-300">
                   <AlertTriangle className="w-5 h-5 shrink-0" />
@@ -413,6 +415,7 @@ export const AdminUserResetTab: React.FC<Props> = ({
           </div>
         )}
       </AnimatePresence>
+      </ModalPortal>
     </motion.div>
   );
 };

@@ -13,6 +13,7 @@ import {
 import { getScoreVisualStyle } from '../utils/reviewTheme.js';
 import { ProxiedImage } from './ProxiedMedia.js';
 import { dispatchAchievementUnlocked } from './AchievementToast.js';
+import { ModalPortal } from './ModalPortal.js';
 import {
   X,
   Search,
@@ -317,19 +318,20 @@ export const ReviewEditorModal: React.FC<ReviewEditorModalProps> = ({
   const charProgressPct = Math.min(100, Math.round((textCheck.meaningfulLength / REVIEW_TEXT_MIN_CHARS) * 100));
 
   return (
-    <div
-      className="fixed inset-0 z-[120] flex items-center justify-center p-2.5 sm:p-4 bg-black/80 backdrop-blur-md"
-      onClick={() => {
-        if (!submitting && !deleting) onClose();
-      }}
-      role="dialog"
-      aria-modal="true"
-      aria-label={lang === 'ru' ? 'Оценка и рецензия' : 'Rating & Review'}
-    >
+    <ModalPortal>
       <div
-        className="w-full max-w-2xl max-h-[90dvh] flex flex-col rounded-2xl aod-liquid-glass-modal border border-white/[0.12] overflow-hidden aod-modal-panel"
-        onClick={(e) => e.stopPropagation()}
+        className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md overflow-y-auto overscroll-contain animate-fadeIn"
+        onClick={() => {
+          if (!submitting && !deleting) onClose();
+        }}
+        role="dialog"
+        aria-modal="true"
+        aria-label={lang === 'ru' ? 'Оценка и рецензия' : 'Rating & Review'}
       >
+        <div
+          className="relative my-auto w-full max-w-2xl max-h-[90dvh] flex flex-col rounded-2xl aod-liquid-glass-modal border border-white/[0.12] overflow-hidden aod-modal-panel"
+          onClick={(e) => e.stopPropagation()}
+        >
         {/* Top Modal Header */}
         <div className="shrink-0 flex items-center justify-between gap-3 px-4 sm:px-6 py-4 border-b border-white/[0.08] bg-black/35">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -467,6 +469,13 @@ export const ReviewEditorModal: React.FC<ReviewEditorModalProps> = ({
                               src={item.cover_url}
                               alt={item.title}
                               className="w-full h-full object-cover"
+                              fallback={
+                                item.target_type === 'track' ? (
+                                  <Music className="w-4 h-4 text-[#736c64]" />
+                                ) : (
+                                  <Disc3 className="w-4 h-4 text-[#736c64]" />
+                                )
+                              }
                             />
                           ) : item.target_type === 'track' ? (
                             <Music className="w-4 h-4 text-[#736c64]" />
@@ -513,6 +522,13 @@ export const ReviewEditorModal: React.FC<ReviewEditorModalProps> = ({
                         src={selectedTarget.cover_url}
                         alt={selectedTarget.title}
                         className="w-full h-full object-cover"
+                        fallback={
+                          selectedTarget.target_type === 'track' ? (
+                            <Music className="w-6 h-6 text-[#8c857b]" />
+                          ) : (
+                            <Disc3 className="w-6 h-6 text-[#8c857b]" />
+                          )
+                        }
                       />
                     ) : selectedTarget.target_type === 'track' ? (
                       <Music className="w-6 h-6 text-[#8c857b]" />
@@ -851,5 +867,6 @@ export const ReviewEditorModal: React.FC<ReviewEditorModalProps> = ({
         )}
       </div>
     </div>
+    </ModalPortal>
   );
 };
