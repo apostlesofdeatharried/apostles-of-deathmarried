@@ -69,6 +69,45 @@ let lastSyncedEtag: string | null = null;
 let lastSyncedModified: string | null = null;
 let lastSyncCheckedAt = 0;
 let lastCloudFreshCheckAt = 0;
+let localDbDirty = false;
+let lastLocalMutationAt = 0;
+
+const DEFAULT_VPS_BACKUP_INTERVAL_MINUTES = 10;
+
+export function isServerlessCloudSyncMode(): boolean {
+  return (
+    Boolean(process.env.VERCEL) ||
+    process.env.CLOUD_SYNC_MODE?.trim().toLowerCase() === 'serverless'
+  );
+}
+
+export function resolveVpsBackupIntervalMs(): number {
+  const raw = process.env.DB_BACKUP_INTERVAL_MINUTES?.trim();
+  const parsed = raw ? Number(raw) : DEFAULT_VPS_BACKUP_INTERVAL_MINUTES;
+  const minutes = Number.isFinite(parsed)
+    ? Math.min(1440, Math.max(1, parsed))
+    : DEFAULT_VPS_BACKUP_INTERVAL_MINUTES;
+  return Math.round(minutes * 60 * 1000);
+}
+
+export function markLocalDbDirty(): void {
+  localDbDirty = true;
+  lastLocalMutationAt = Date.now();
+}
+
+export function isLocalDbDirty(): boolean {
+  return localDbDirty;
+}
+
+/**
+ * Marks the existing local SQLite file on disk as authoritative for VPS mode so
+ * periodic/shutdown S3 backups can run without overwriting local data with a pull.
+ */
+export function markLocalDatabaseAuthoritative(): void {
+  isCloudRestored = true;
+  cloudRestoreStatus = 'restored';
+  cloudRestoreError = null;
+}
 
 // Serializes all database pull/push operations on this process so concurrent requests
 // never overwrite each other's DB handle or drop a mutation upload.
@@ -213,6 +252,7 @@ async function uploadCurrentDatabaseInternal(): Promise<SyncPushResult> {
     return { ok: false, error: errMsg };
   }
 
+  const mutationTsBeforeUpload = lastLocalMutationAt;
   let buffer: Buffer;
   try {
     checkpointDatabase();
@@ -242,6 +282,9 @@ async function uploadCurrentDatabaseInternal(): Promise<SyncPushResult> {
           isCloudRestored = true;
           cloudRestoreStatus = 'restored';
           cloudRestoreError = null;
+          if (lastLocalMutationAt === mutationTsBeforeUpload) {
+            localDbDirty = false;
+          }
 
           return {
             ok: true,
@@ -302,6 +345,9 @@ async function uploadCurrentDatabaseInternal(): Promise<SyncPushResult> {
         isCloudRestored = true;
         cloudRestoreStatus = 'restored';
         cloudRestoreError = null;
+        if (lastLocalMutationAt === mutationTsBeforeUpload) {
+          localDbDirty = false;
+        }
 
         return {
           ok: true,
@@ -846,6 +892,77 @@ export function scheduleBackgroundCloudBackup(debounceMs = 150): Promise<SyncPus
 }
 
 /**
+ * VPS startup bootstrap:
+ * - If a non-empty local apostles.db already exists on disk (and FORCE_S3_RESTORE_ON_BOOT !== 'true'),
+ *   keep the local file authoritative without downloading from S3.
+ * - If local apostles.db does not exist on disk, download the latest snapshot from Yandex Object Storage
+ *   and write it to the local disk path.
+ */
+export async function ensureVpsStartupDatabaseReady(dbExistedBeforeBoot: boolean): Promise<{
+  action: 'restored_from_cloud' | 'kept_local' | 'cloud_not_configured' | 'cloud_not_found' | 'restore_failed';
+  error?: string;
+}> {
+  if (!isCloudStorageConfigured()) {
+    isCloudRestored = true;
+    cloudRestoreStatus = 'skipped';
+    cloudRestoreError = null;
+    return { action: 'cloud_not_configured' };
+  }
+
+  const forceRestore = process.env.FORCE_S3_RESTORE_ON_BOOT?.trim().toLowerCase() === 'true';
+  if (dbExistedBeforeBoot && !forceRestore) {
+    markLocalDatabaseAuthoritative();
+    console.log(
+      `[CloudSync] VPS startup: local database found at ${getDbPath()}; using local disk directly with background S3 backups.`
+    );
+    return { action: 'kept_local' };
+  }
+
+  console.log(
+    `[CloudSync] VPS startup: ${forceRestore ? 'FORCE_S3_RESTORE_ON_BOOT enabled' : 'local database not found on disk'}; downloading ${DB_OBJECT_PATH} from cloud storage...`
+  );
+  await ensureCloudDatabaseRestored();
+
+  if (cloudRestoreStatus === 'restored') {
+    localDbDirty = false;
+    return { action: 'restored_from_cloud' };
+  }
+  if (cloudRestoreStatus === 'not_found') {
+    return { action: 'cloud_not_found' };
+  }
+  console.error(
+    `[CloudSync] CRITICAL: Startup restore failed (${cloudRestoreError || 'unknown error'}). Remote S3 backup uploads remain locked to protect existing remote data.`
+  );
+  return { action: 'restore_failed', error: cloudRestoreError || 'restore failed' };
+}
+
+/**
+ * Background / graceful-shutdown S3 backup helper for VPS mode.
+ */
+export async function syncLocalDatabaseBackupIfNeeded(options: {
+  force?: boolean;
+  reason?: string;
+} = {}): Promise<{ skipped: boolean; result?: SyncPushResult }> {
+  if (!isCloudStorageConfigured()) {
+    return { skipped: true };
+  }
+  if (!options.force && !localDbDirty) {
+    return { skipped: true };
+  }
+
+  const reason = options.reason || 'background';
+  const result = await pushDatabaseBackupNow();
+  if (result.ok) {
+    console.log(
+      `[CloudSync] VPS backup (${reason}) uploaded ${result.bytes ?? 0} bytes to ${DB_OBJECT_PATH}`
+    );
+  } else {
+    console.error(`[CloudSync] VPS backup (${reason}) failed: ${result.error || 'unknown error'}`);
+  }
+  return { skipped: false, result };
+}
+
+/**
  * Uploads a media file (MP3, OGG, M4A, cover image, avatar, creation) to Yandex Object Storage
  * (`uploads/...`, public-read, immutable) or falls back to Supabase Storage (`media/...`).
  */
@@ -1132,6 +1249,9 @@ export function getCloudSyncStatus() {
 
   return {
     environment: isVercel ? 'vercel-serverless' : 'node-server',
+    sync_mode: isServerlessCloudSyncMode()
+      ? 'serverless-write-through'
+      : 'vps-local-periodic-backup',
     database_path: getDbPath(),
     s3Configured: s3Ready,
     s3Bucket: s3Ready ? s3Cfg.bucket : null,
@@ -1144,6 +1264,8 @@ export function getCloudSyncStatus() {
     cloudRestoreStatus,
     cloudRestoreError,
     isCloudRestored,
+    local_db_dirty: localDbDirty,
+    backup_interval_minutes: Math.round(resolveVpsBackupIntervalMs() / 60000),
     cloud_persistence_enabled: cloudReady,
     direct_media_upload_enabled: cloudReady,
     storage_bucket: cloudReady ? bucketName : null,
@@ -1183,6 +1305,8 @@ export function _configureCloudSyncForTests(
   lastSyncedModified = null;
   lastSyncCheckedAt = 0;
   lastCloudFreshCheckAt = 0;
+  localDbDirty = false;
+  lastLocalMutationAt = 0;
   syncQueue = Promise.resolve();
   if (bgBackupTimer) {
     clearTimeout(bgBackupTimer);

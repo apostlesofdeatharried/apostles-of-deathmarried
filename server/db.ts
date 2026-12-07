@@ -1,3 +1,4 @@
+import './loadEnv.js';
 import Database from 'better-sqlite3';
 import path from 'path';
 import fs from 'fs';
@@ -8,8 +9,9 @@ const isVercel = Boolean(process.env.VERCEL);
 const bundledDbPath = path.resolve(process.cwd(), 'data', 'apostles.db');
 
 function resolveWritableDbPath(): string {
-  if (process.env.NODE_ENV === 'test' && process.env.APOSTLES_DB_PATH) {
-    return process.env.APOSTLES_DB_PATH;
+  const explicitPath = process.env.APOSTLES_DB_PATH?.trim();
+  if (explicitPath) {
+    return path.resolve(explicitPath);
   }
   const hasRemoteStorage = Boolean(
     (process.env.S3_BUCKET?.trim() && process.env.S3_ACCESS_KEY_ID?.trim() && process.env.S3_SECRET_ACCESS_KEY?.trim()) ||
@@ -51,7 +53,13 @@ function resolveWritableDbPath(): string {
 }
 
 const activeDbPath = resolveWritableDbPath();
-const dbExistedBeforeBoot = fs.existsSync(activeDbPath);
+const dbExistedBeforeBoot = (() => {
+  try {
+    return fs.existsSync(activeDbPath) && fs.statSync(activeDbPath).size > 0;
+  } catch {
+    return false;
+  }
+})();
 
 function openConfiguredDatabase(dbPath: string): Database.Database {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });

@@ -1,3 +1,4 @@
+import './server/loadEnv.js';
 import express, { Request, Response, NextFunction } from 'express';
 import cookieParser from 'cookie-parser';
 import multer from 'multer';
@@ -10,6 +11,7 @@ import {
   db,
   getDb,
   getDbPath,
+  didDatabaseExistOnBoot,
   getModerationActionsDiagnostics,
   initDatabase,
   closeDatabase,
@@ -17,10 +19,14 @@ import {
 import { executeAdminUserReset } from './server/adminUserReset.js';
 import {
   ensureCloudDatabaseRestored,
+  ensureVpsStartupDatabaseReady,
   syncCloudDatabase,
   syncIfCloudNewer,
   pushDatabaseBackupNow,
-  scheduleBackgroundCloudBackup,
+  syncLocalDatabaseBackupIfNeeded,
+  isServerlessCloudSyncMode,
+  markLocalDbDirty,
+  resolveVpsBackupIntervalMs,
   getCloudSyncStatus,
   isSupabaseConfigured,
   isCloudStorageConfigured,
@@ -38,7 +44,6 @@ import {
   MAX_MEDIA_PROXY_CHUNK_BYTES,
   normalizeUploadSubpath,
   s3GetMediaObjectRange,
-  s3ListKeysByPrefix,
 } from './server/s3Storage.js';
 import { runSupabaseToS3Migration } from './server/s3Migration.js';
 import {
@@ -215,12 +220,6 @@ const STATELESS_POST_PATHS = new Set([
   '/api/auth/login',
   '/api/listening/heartbeat',
 ]);
-const BACKGROUND_SYNC_MUTATION_PATHS = new Set([
-  '/api/reactions/toggle',
-  '/api/quests/archive-visit',
-  '/api/achievements/track-complete',
-  '/api/notifications/read',
-]);
 const MUTATING_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 let lastListeningCloudSyncAt = 0;
 const LISTENING_CLOUD_SYNC_INTERVAL_MS = 5 * 60 * 1000;
@@ -231,6 +230,12 @@ async function flushCloudBackupAndRespond(
   statusCode = 200
 ): Promise<void> {
   res.locals.cloudBackupDone = true;
+  if (!isServerlessCloudSyncMode()) {
+    // VPS mode: SQLite is persisted directly on local disk; periodic timer & shutdown hook push S3 backups.
+    markLocalDbDirty();
+    res.status(statusCode).json(body);
+    return;
+  }
   if (isCloudStorageConfigured()) {
     try {
       const syncResult = await pushDatabaseBackupNow();
@@ -260,13 +265,29 @@ async function flushCloudBackupAndRespond(
   res.status(statusCode).json(body);
 }
 
-const CLOUD_READ_SYNC_TTL_MS = 25000;
+const CLOUD_READ_SYNC_TTL_MS = 15000;
 
-// Cold-start restore + ETag-based warm-container sync + write-through backup on mutations.
-// CRITICAL: DB backup upload to cloud storage (Yandex S3 or Supabase fallback) ONLY runs after successful mutating requests (POST/PUT/PATCH/DELETE).
+// In VPS mode (default): zero per-request S3 roundtrips — reads/writes go straight to local SQLite,
+// and successful mutations mark local DB dirty for the background 10-minute timer & shutdown backup.
+// In Vercel serverless mode: cold-start restore + ETag-based warm-container sync + write-through backup.
 app.use(async (req: Request, res: Response, next: NextFunction) => {
   const isUploadsRequest = req.path.startsWith('/uploads');
   const isMediaProxyRequest = req.path.startsWith('/api/media-proxy/');
+  const isMutation =
+    MUTATING_HTTP_METHODS.has(req.method) && !STATELESS_POST_PATHS.has(req.path);
+
+  if (!isServerlessCloudSyncMode()) {
+    if (req.path.startsWith('/api') && !isMediaProxyRequest && isMutation) {
+      res.on('finish', () => {
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+          markLocalDbDirty();
+        }
+      });
+    }
+    next();
+    return;
+  }
+
   const needsDbSync =
     (req.path.startsWith('/api') && !isMediaProxyRequest) ||
     ((isUploadsRequest || isMediaProxyRequest) && !isS3Configured());
@@ -283,23 +304,15 @@ app.use(async (req: Request, res: Response, next: NextFunction) => {
         });
         return;
       }
-      const isMutation =
-        MUTATING_HTTP_METHODS.has(req.method) && !STATELESS_POST_PATHS.has(req.path);
-      const isBackgroundSyncMutation =
-        isMutation && BACKGROUND_SYNC_MUTATION_PATHS.has(req.path);
 
       if (isApiRoute && isMutation) {
-        if (isBackgroundSyncMutation) {
-          await syncIfCloudNewer({ minIntervalMs: CLOUD_READ_SYNC_TTL_MS });
-        } else {
-          const pullRes = await syncIfCloudNewer({ force: true });
-          if (pullRes.error) {
-            res.status(503).json({
-              error: 'Не удалось синхронизировать актуальное состояние базы данных. Повторите попытку через пару секунд.',
-              cloud_sync_error: pullRes.error,
-            });
-            return;
-          }
+        const pullRes = await syncIfCloudNewer({ force: true });
+        if (pullRes.error) {
+          res.status(503).json({
+            error: 'Не удалось синхронизировать актуальное состояние базы данных. Повторите попытку через пару секунд.',
+            cloud_sync_error: pullRes.error,
+          });
+          return;
         }
         res.locals.cloudSyncPreChecked = true;
       } else if (isApiRoute && (req.method === 'GET' || req.method === 'HEAD' || req.path === '/api/auth/login')) {
@@ -308,8 +321,8 @@ app.use(async (req: Request, res: Response, next: NextFunction) => {
       }
 
       if (isMutation) {
-        // Flush checkpointed SQLite snapshot to cloud storage BEFORE sending the HTTP 2xx response
-        // for critical mutations, or push via non-blocking background sync for high-frequency endpoints.
+        // Flush checkpointed SQLite snapshot to cloud storage BEFORE sending the HTTP 2xx response.
+        // If cloud upload fails, return HTTP 500 with the exact error instead of a false 200 OK.
         const originalJson = res.json.bind(res);
         let cloudSyncHandled = false;
         res.json = ((body: any) => {
@@ -318,10 +331,6 @@ app.use(async (req: Request, res: Response, next: NextFunction) => {
           }
           cloudSyncHandled = true;
           if (res.statusCode >= 200 && res.statusCode < 300) {
-            if (isBackgroundSyncMutation) {
-              scheduleBackgroundCloudBackup(150);
-              return originalJson(body);
-            }
             pushDatabaseBackupNow()
               .then((syncResult) => {
                 if (!syncResult.ok) {
@@ -1312,10 +1321,14 @@ app.post('/api/auth/login', authRateLimit, async (req: Request, res: Response) =
   });
 
   // Best-effort cloud sync ONLY when meaningful DB state changed; never block/fail stateless HMAC login
-  if (dbMutatedOnLogin && isCloudStorageConfigured()) {
-    pushDatabaseBackupNow().catch((err) => {
-      console.warn('[CloudSync] Non-fatal login backup warning:', err);
-    });
+  if (dbMutatedOnLogin) {
+    if (isServerlessCloudSyncMode() && isCloudStorageConfigured()) {
+      pushDatabaseBackupNow().catch((err) => {
+        console.warn('[CloudSync] Non-fatal login backup warning:', err);
+      });
+    } else {
+      markLocalDbDirty();
+    }
   }
 
   const {
@@ -1950,9 +1963,7 @@ app.post('/api/notifications/read', requireAuth, async (req: AuthRequest, res: R
     SELECT COUNT(*) as cnt FROM notifications WHERE user_id = ? AND is_read = 0
   `).get(userId) as { cnt?: number } | undefined;
 
-  res.locals.cloudBackupDone = true;
-  scheduleBackgroundCloudBackup(150);
-  res.json({ ok: true, unreadCount: Number(unreadRow?.cnt || 0) });
+  await flushCloudBackupAndRespond(res, { ok: true, unreadCount: Number(unreadRow?.cnt || 0) });
 });
 
 app.post('/api/rules/accept', requireAuth, async (req: AuthRequest, res: Response) => {
@@ -2809,157 +2820,6 @@ app.get('/api/admin/audio-files', requireAdmin, (_req: Request, res: Response) =
   res.json({ files });
 });
 
-function extractCoverHealthSubpath(rawUrl: string | null | undefined): {
-  kind: 'empty' | 'upload' | 'local_asset' | 'external';
-  subpath?: string;
-  rawSubpath?: string;
-} {
-  const trimmed = String(rawUrl || '').trim();
-  if (!trimmed) return { kind: 'empty' };
-
-  const stripQuery = (s: string) => s.split('?')[0].split('#')[0];
-  const decodeSafe = (s: string) => {
-    try {
-      return decodeURIComponent(s);
-    } catch {
-      return s;
-    }
-  };
-
-  const cleanNoQuery = stripQuery(trimmed);
-  if (cleanNoQuery.startsWith('/audio/') || cleanNoQuery.startsWith('/assets/')) {
-    return { kind: 'local_asset', subpath: cleanNoQuery };
-  }
-
-  let candidate: string | null = null;
-  if (cleanNoQuery.startsWith('/api/media-proxy/')) {
-    candidate = cleanNoQuery.slice('/api/media-proxy/'.length);
-  } else if (cleanNoQuery.startsWith('/uploads/')) {
-    candidate = cleanNoQuery.slice('/uploads/'.length);
-  } else {
-    try {
-      const parsed = new URL(trimmed, 'http://localhost');
-      const pathname = parsed.pathname;
-      if (pathname.startsWith('/api/media-proxy/')) {
-        candidate = pathname.slice('/api/media-proxy/'.length);
-      } else if (pathname.startsWith('/uploads/')) {
-        candidate = pathname.slice('/uploads/'.length);
-      } else {
-        const uploadsIdx = pathname.indexOf('/uploads/');
-        if (uploadsIdx >= 0) {
-          candidate = pathname.slice(uploadsIdx + '/uploads/'.length);
-        } else {
-          const supaMatch = pathname.match(
-            /\/storage\/v1\/object\/(?:public|sign|authenticated)\/[^/]+\/(?:uploads\/|media\/)?(.+)$/
-          );
-          if (supaMatch?.[1]) {
-            candidate = supaMatch[1];
-          }
-        }
-      }
-    } catch {
-      return { kind: 'external' };
-    }
-  }
-
-  if (!candidate) {
-    return { kind: 'external' };
-  }
-  const normalizedRaw = normalizeUploadSubpath(candidate);
-  const normalizedDecoded = normalizeUploadSubpath(decodeSafe(candidate));
-  if (!normalizedDecoded && !normalizedRaw) {
-    return { kind: 'external' };
-  }
-  return {
-    kind: 'upload',
-    subpath: normalizedDecoded || normalizedRaw || undefined,
-    rawSubpath: normalizedRaw || undefined,
-  };
-}
-
-app.get('/api/admin/archive/cover-health', requireAdmin, async (_req: Request, res: Response) => {
-  try {
-    const albumRows = db.prepare('SELECT id, cover_url FROM albums').all() as Array<{
-      id: string;
-      cover_url?: string | null;
-    }>;
-    const singleRows = db.prepare('SELECT id, cover_url FROM singles').all() as Array<{
-      id: string;
-      cover_url?: string | null;
-    }>;
-
-    const s3Configured = isS3Configured();
-    let s3Keys: Set<string> | null = null;
-    if (s3Configured) {
-      try {
-        s3Keys = await s3ListKeysByPrefix('uploads/', 15000);
-      } catch (err: any) {
-        console.warn('[AdminCoverHealth] Failed to list S3 keys:', err?.message || err);
-      }
-    }
-
-    const blobNames = new Set<string>(
-      (db.prepare('SELECT filename FROM uploaded_blobs').all() as Array<{ filename: string }>).map((r) =>
-        String(r.filename)
-      )
-    );
-    const publicUploadsDir = path.resolve(process.cwd(), 'public', 'uploads');
-
-    const checkUrlStatus = (rawUrl: string | null | undefined): 'ok' | 'missing' | 'empty' | 'external' => {
-      const parsed = extractCoverHealthSubpath(rawUrl);
-      if (parsed.kind === 'empty') return 'empty';
-      if (parsed.kind === 'external') return 'external';
-      if (parsed.kind === 'local_asset') {
-        const rel = String(parsed.subpath || '').replace(/^\/+/, '');
-        const p1 = path.resolve(process.cwd(), 'public', rel);
-        const p2 = path.resolve(process.cwd(), 'dist', rel);
-        return fs.existsSync(p1) || fs.existsSync(p2) ? 'ok' : 'missing';
-      }
-
-      const sub = parsed.subpath || '';
-      const rawSub = parsed.rawSubpath || '';
-      if (s3Configured && s3Keys) {
-        if (
-          (sub && (s3Keys.has(`uploads/${sub}`) || s3Keys.has(`uploads/media/${sub}`))) ||
-          (rawSub && (s3Keys.has(`uploads/${rawSub}`) || s3Keys.has(`uploads/media/${rawSub}`)))
-        ) {
-          return 'ok';
-        }
-      }
-
-      const fname = path.basename(sub || rawSub);
-      if (fname && !fname.includes('..')) {
-        if (blobNames.has(fname)) return 'ok';
-        const d1 = path.join(uploadDir, fname);
-        const d2 = path.join(publicUploadsDir, fname);
-        if (fs.existsSync(d1) || fs.existsSync(d2)) return 'ok';
-      }
-
-      return s3Configured && !s3Keys ? 'external' : 'missing';
-    };
-
-    const albums: Record<string, 'ok' | 'missing' | 'empty' | 'external'> = {};
-    for (const row of albumRows) {
-      albums[row.id] = checkUrlStatus(row.cover_url);
-    }
-
-    const singles: Record<string, 'ok' | 'missing' | 'empty' | 'external'> = {};
-    for (const row of singleRows) {
-      singles[row.id] = checkUrlStatus(row.cover_url);
-    }
-
-    res.json({
-      ok: true,
-      configured: s3Configured,
-      albums,
-      singles,
-    });
-  } catch (err: any) {
-    console.error('[AdminCoverHealth] Failed to check cover health:', err?.message || err);
-    res.status(500).json({ error: 'Не удалось проверить статус обложек' });
-  }
-});
-
 // ----------------------------------------------------------------------------
 // API: GAMES & XP (24H UTC DAILY CHALLENGES + LEADERBOARD)
 // ----------------------------------------------------------------------------
@@ -3491,7 +3351,7 @@ function setNoStoreHeaders(res: Response): void {
 }
 
 async function syncLatestCloudDbBeforeGame(res: Response, isMutation = false): Promise<boolean> {
-  if (!isCloudStorageConfigured()) return true;
+  if (!isServerlessCloudSyncMode() || !isCloudStorageConfigured()) return true;
   if (res.locals?.cloudSyncPreChecked && (!isMutation || MUTATING_HTTP_METHODS.has(res.req?.method || ''))) {
     return true;
   }
@@ -5376,9 +5236,7 @@ app.post('/api/achievements/track-complete', requireAuth, async (req: AuthReques
     return;
   }
 
-  res.locals.cloudBackupDone = true;
-  scheduleBackgroundCloudBackup(150);
-  res.json({
+  await flushCloudBackupAndRespond(res, {
     ok: true,
     counted: true,
     track_id: rawTrackId,
@@ -5471,9 +5329,7 @@ app.post('/api/quests/archive-visit', requireAuth, async (req: AuthRequest, res:
     recordQuestProgress(db, userId, 'archive_visit', 1);
   })();
   const claimable = getClaimableQuestsCount(db, userId);
-  res.locals.cloudBackupDone = true;
-  scheduleBackgroundCloudBackup(150);
-  res.json({
+  await flushCloudBackupAndRespond(res, {
     ok: true,
     claimable_quests_count: claimable,
   });
@@ -5617,18 +5473,22 @@ app.post('/api/listening/heartbeat', requireAuth, async (req: AuthRequest, res: 
 
   const claimable = getClaimableQuestsCount(db, userId);
 
-  // Throttled S3 backup so 60s heartbeats never overload Object Storage
-  if (isCloudStorageConfigured()) {
-    const shouldSyncNow =
-      xpAwarded > 0 ||
-      newlyUnlocked.length > 0 ||
-      secretTriggered ||
-      Date.now() - lastListeningCloudSyncAt >= LISTENING_CLOUD_SYNC_INTERVAL_MS;
-    if (shouldSyncNow) {
-      lastListeningCloudSyncAt = Date.now();
-      pushDatabaseBackupNow().catch((err) => {
-        console.warn('[Listening] Deferred cloud sync failed:', err?.message || err);
-      });
+  // In VPS mode mark local DB dirty for the periodic/shutdown S3 backup; in serverless mode run throttled sync
+  if (acceptedSeconds > 0 || xpAwarded > 0 || newlyUnlocked.length > 0 || secretTriggered) {
+    if (isServerlessCloudSyncMode() && isCloudStorageConfigured()) {
+      const shouldSyncNow =
+        xpAwarded > 0 ||
+        newlyUnlocked.length > 0 ||
+        secretTriggered ||
+        Date.now() - lastListeningCloudSyncAt >= LISTENING_CLOUD_SYNC_INTERVAL_MS;
+      if (shouldSyncNow) {
+        lastListeningCloudSyncAt = Date.now();
+        pushDatabaseBackupNow().catch((err) => {
+          console.warn('[Listening] Deferred cloud sync failed:', err?.message || err);
+        });
+      }
+    } else {
+      markLocalDbDirty();
     }
   }
 
@@ -6084,24 +5944,10 @@ app.post('/api/shop/buy', requireAuth, async (req: AuthRequest, res: Response) =
     return;
   }
 
-  const updatedProfile = db.prepare(`
-    SELECT xp, total_xp, level, equipped_frame, equipped_banner, equipped_name_style,
-           equipped_badge, equipped_title, equipped_theme, equipped_effect
-    FROM profiles WHERE user_id = ?
-  `).get(userId) as any;
-  const inventory = db.prepare(`
-    SELECT ui.*, si.name_ru, si.name_en, si.description_ru, si.description_en, si.category, si.preview_value, si.rarity
-    FROM user_inventory ui
-    JOIN shop_items si ON si.id = ui.item_id
-    WHERE ui.user_id = ?
-    ORDER BY ui.purchased_at DESC
-  `).all(userId) as any[];
-  const ownedItemIds = inventory.map((row) => row.item_id);
-
+  const updatedProfile = db.prepare('SELECT xp, total_xp, level FROM profiles WHERE user_id = ?').get(userId) as any;
   await flushCloudBackupAndRespond(res, {
     ok: true,
     item_id: purchasedItem.id,
-    purchased_item: purchasedItem,
     cost_xp: purchasedCostXp,
     xp_spent: purchasedCostXp,
     new_xp: updatedProfile.xp,
@@ -6109,8 +5955,6 @@ app.post('/api/shop/buy', requireAuth, async (req: AuthRequest, res: Response) =
     total_xp: updatedProfile.total_xp,
     level: updatedProfile.level,
     profile: updatedProfile,
-    owned_item_ids: ownedItemIds,
-    inventory,
     newly_unlocked_achievements: newlyUnlocked,
   });
 });
@@ -6171,25 +6015,7 @@ app.post('/api/shop/equip', requireAuth, async (req: AuthRequest, res: Response)
            equipped_title, equipped_theme, equipped_effect
     FROM profiles WHERE user_id = ?
   `).get(userId);
-  const inventory = db.prepare(`
-    SELECT ui.*, si.name_ru, si.name_en, si.description_ru, si.description_en, si.category, si.preview_value, si.rarity
-    FROM user_inventory ui
-    JOIN shop_items si ON si.id = ui.item_id
-    WHERE ui.user_id = ?
-    ORDER BY ui.purchased_at DESC
-  `).all(userId) as any[];
-  const ownedItemIds = inventory.map((row) => row.item_id);
-
-  await flushCloudBackupAndRespond(res, {
-    ok: true,
-    item_id,
-    is_equipped: shouldEquip,
-    category: owned.category,
-    equipped: equippedState,
-    owned_item_ids: ownedItemIds,
-    inventory,
-    newly_unlocked_achievements: newlyUnlocked,
-  });
+  await flushCloudBackupAndRespond(res, { ok: true, is_equipped: shouldEquip, category: owned.category, equipped: equippedState, newly_unlocked_achievements: newlyUnlocked });
 });
 
 app.get('/api/shop/inventory', requireAuth, (req: AuthRequest, res: Response) => {
@@ -10398,42 +10224,33 @@ app.get('/api/media-proxy/*', async (req: Request, res: Response) => {
   }
 
   if (isS3Configured()) {
-    const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
-    const rawNormalized = normalizeUploadSubpath(rawSubpath);
-    const candidateKeys = Array.from(
-      new Set(
-        [
-          `uploads/${normalizedSubpath}`,
-          rawNormalized && rawNormalized !== normalizedSubpath ? `uploads/${rawNormalized}` : null,
-          `uploads/media/${normalizedSubpath}`,
-        ].filter((k): k is string => Boolean(k))
-      )
-    );
+    const s3Key = `uploads/${normalizedSubpath}`;
     try {
-      for (const s3Key of candidateKeys) {
-        const s3Range = await s3GetMediaObjectRange(s3Key, rangeHeader);
-        if (!s3Range.notFound) {
-          res.status(s3Range.status);
-          res.setHeader('Content-Type', s3Range.contentType);
-          res.setHeader('Accept-Ranges', 'bytes');
-          res.setHeader('Cache-Control', 'public, max-age=31536000, s-maxage=31536000, immutable');
-          if (s3Range.etag) {
-            res.setHeader('ETag', s3Range.etag);
-          }
-          if (s3Range.contentRange) {
-            res.setHeader('Content-Range', s3Range.contentRange);
-          }
-          if (s3Range.status === 416) {
-            res.end();
-            return;
-          }
-          res.setHeader('Content-Length', String(s3Range.contentLength));
-          res.end(req.method === 'HEAD' ? undefined : s3Range.body);
+      const s3Range = await s3GetMediaObjectRange(
+        s3Key,
+        typeof req.headers.range === 'string' ? req.headers.range : undefined
+      );
+      if (!s3Range.notFound) {
+        res.status(s3Range.status);
+        res.setHeader('Content-Type', s3Range.contentType);
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('Cache-Control', 'public, max-age=31536000, s-maxage=31536000, immutable');
+        if (s3Range.etag) {
+          res.setHeader('ETag', s3Range.etag);
+        }
+        if (s3Range.contentRange) {
+          res.setHeader('Content-Range', s3Range.contentRange);
+        }
+        if (s3Range.status === 416) {
+          res.end();
           return;
         }
+        res.setHeader('Content-Length', String(s3Range.contentLength));
+        res.end(req.method === 'HEAD' ? undefined : s3Range.body);
+        return;
       }
     } catch (err: any) {
-      console.error('[MediaProxy] S3 range fetch failed:', candidateKeys[0], err?.message || err);
+      console.error('[MediaProxy] S3 range fetch failed:', s3Key, err?.message || err);
       res.status(502).json({ error: 'Failed to stream media from object storage' });
       return;
     }
@@ -10892,32 +10709,19 @@ app.post('/api/reactions/toggle', requireAuth, async (req: AuthRequest, res: Res
   const userId = req.user!.id;
   const legacyType = emoji === '💀' ? 'skull' : 'rose';
   let active = false;
-  let switched = false;
   let supportXpGranted = 0;
   let giverXpAwarded = 0;
 
   db.transaction(() => {
-    const existingRows = db.prepare(`
-      SELECT id, emoji FROM reactions
-      WHERE user_id = ? AND target_type = ? AND target_id = ?
-    `).all(userId, targetType, targetId) as Array<{ id: string; emoji: string }>;
+    const existing = db.prepare(`
+      SELECT id FROM reactions
+      WHERE user_id = ? AND target_type = ? AND target_id = ? AND emoji = ?
+    `).get(userId, targetType, targetId, emoji) as { id: string } | undefined;
 
-    const isExactToggleOff = existingRows.length === 1 && existingRows[0].emoji === emoji;
-
-    if (isExactToggleOff) {
-      db.prepare('DELETE FROM reactions WHERE user_id = ? AND target_type = ? AND target_id = ?').run(
-        userId,
-        targetType,
-        targetId
-      );
+    if (existing) {
+      db.prepare('DELETE FROM reactions WHERE id = ?').run(existing.id);
       active = false;
     } else {
-      switched = existingRows.length > 0;
-      db.prepare('DELETE FROM reactions WHERE user_id = ? AND target_type = ? AND target_id = ?').run(
-        userId,
-        targetType,
-        targetId
-      );
       db.prepare(`
         INSERT INTO reactions (id, user_id, target_type, target_id, emoji, reaction_type)
         VALUES (?, ?, ?, ?, ?, ?)
@@ -10992,14 +10796,9 @@ app.post('/api/reactions/toggle', requireAuth, async (req: AuthRequest, res: Res
   const batch = getReactionsBatchMap([{ target_type: targetType, target_id: targetId }], userId);
   const summary = batch[`${targetType}:${targetId}`] || { counts: {}, user_reactions: [], total: 0 };
 
-  // Respond immediately after SQLite commit and persist snapshot to Yandex S3 asynchronously
-  res.locals.cloudBackupDone = true;
-  scheduleBackgroundCloudBackup(150);
-
-  res.status(200).json({
+  await flushCloudBackupAndRespond(res, {
     ok: true,
     active,
-    switched,
     emoji,
     summary,
     support_xp_granted: supportXpGranted,
@@ -11859,16 +11658,69 @@ app.get('/sitemap.xml', (_req: Request, res: Response) => {
 });
 
 // ----------------------------------------------------------------------------
-// VITE INTEGRATION & SSR / SPA SERVING
+// VITE INTEGRATION & PRODUCTION STATIC / SPA SERVING
 // ----------------------------------------------------------------------------
 
+export function mountProductionStaticServing(
+  targetApp: express.Express,
+  distDir = path.resolve(process.cwd(), 'dist')
+): void {
+  const assetsDir = path.join(distDir, 'assets');
+  const indexHtmlPath = path.join(distDir, 'index.html');
+
+  // Return clean JSON 404 for unknown /api/* endpoints instead of falling through to index.html
+  targetApp.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API route not found' });
+  });
+
+  if (fs.existsSync(assetsDir)) {
+    targetApp.use(
+      '/assets',
+      express.static(assetsDir, {
+        maxAge: '365d',
+        immutable: true,
+      })
+    );
+  }
+
+  targetApp.use(
+    express.static(distDir, {
+      index: false,
+      etag: true,
+      maxAge: '1h',
+    })
+  );
+
+  targetApp.get('*', (req: Request, res: Response, next: NextFunction) => {
+    if (
+      req.path.startsWith('/api/') ||
+      req.path === '/api' ||
+      req.path.startsWith('/uploads/')
+    ) {
+      next();
+      return;
+    }
+    if (!fs.existsSync(indexHtmlPath)) {
+      res.status(503).send('Frontend build not found in dist/. Run "npm run build" first.');
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-cache');
+    res.sendFile(indexHtmlPath);
+  });
+}
+
 async function startServer() {
-  if (isCloudStorageConfigured()) {
-    await ensureCloudDatabaseRestored();
+  if (isServerlessCloudSyncMode()) {
+    if (isCloudStorageConfigured()) {
+      await ensureCloudDatabaseRestored();
+    }
+  } else {
+    await ensureVpsStartupDatabaseReady(didDatabaseExistOnBoot());
   }
 
   const httpServer = http.createServer(app);
   let viteServer: { close: () => Promise<void> } | null = null;
+  let backupTimer: NodeJS.Timeout | null = null;
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
@@ -11886,10 +11738,20 @@ async function startServer() {
     viteServer = vite;
     app.use(vite.middlewares);
   } else {
-    app.use(express.static(path.resolve(process.cwd(), 'dist')));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.resolve(process.cwd(), 'dist', 'index.html'));
-    });
+    mountProductionStaticServing(app);
+  }
+
+  if (!isServerlessCloudSyncMode() && isCloudStorageConfigured()) {
+    const backupIntervalMs = resolveVpsBackupIntervalMs();
+    backupTimer = setInterval(() => {
+      syncLocalDatabaseBackupIfNeeded({ reason: 'periodic-timer' }).catch((err) => {
+        console.error('[CloudSync] Periodic background backup error:', err);
+      });
+    }, backupIntervalMs);
+    backupTimer.unref();
+    console.log(
+      `[CloudSync] VPS mode active: local SQLite at ${getDbPath()}, background S3 backup every ${Math.round(backupIntervalMs / 60000)} min and on SIGINT/SIGTERM.`
+    );
   }
 
   httpServer.on('error', (err: NodeJS.ErrnoException) => {
@@ -11900,7 +11762,9 @@ async function startServer() {
   });
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`[Apostles of deathmarried] Server running on http://0.0.0.0:${PORT}`);
+    console.log(
+      `[Apostles of deathmarried] Server running on http://0.0.0.0:${PORT} (mode=${process.env.NODE_ENV === 'production' ? 'production' : 'development'})`
+    );
   });
 
   let shuttingDown = false;
@@ -11908,19 +11772,41 @@ async function startServer() {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[Apostles of deathmarried] Received ${signal}, shutting down cleanly...`);
-    httpServer.close(() => {
-      Promise.resolve(viteServer?.close())
-        .catch(() => {})
-        .finally(() => {
-          closeDatabase();
-          process.exit(0);
-        });
-    });
-    // Force exit if keep-alive connections stall shutdown
-    setTimeout(() => {
+    if (backupTimer) {
+      clearInterval(backupTimer);
+      backupTimer = null;
+    }
+
+    // Safety cap so shutdown cannot hang forever if S3 or a socket stalls
+    const forceTimer = setTimeout(() => {
+      console.warn('[Apostles of deathmarried] Graceful shutdown timed out, closing database and exiting.');
       closeDatabase();
       process.exit(0);
-    }, 3000).unref();
+    }, 12000);
+    forceTimer.unref();
+
+    const finalizeShutdown = async () => {
+      try {
+        await Promise.resolve(viteServer?.close()).catch(() => {});
+        if (!isServerlessCloudSyncMode() && isCloudStorageConfigured()) {
+          await Promise.race([
+            syncLocalDatabaseBackupIfNeeded({ force: true, reason: `shutdown:${signal}` }),
+            new Promise((resolve) => setTimeout(resolve, 9000)),
+          ]).catch((err) => {
+            console.error('[CloudSync] Final shutdown S3 backup failed:', err);
+          });
+        }
+      } finally {
+        closeDatabase();
+        clearTimeout(forceTimer);
+        process.exit(0);
+      }
+    };
+
+    httpServer.close(() => {
+      void finalizeShutdown();
+    });
+    httpServer.closeIdleConnections?.();
   };
 
   process.once('SIGINT', () => shutdown('SIGINT'));
